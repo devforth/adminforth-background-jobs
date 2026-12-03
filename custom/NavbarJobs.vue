@@ -35,7 +35,7 @@
       v-if="jobs.length"
       class="mt-1 border-t border-lightDialogBreakLine pt-1 dark:border-darkDialogBreakLine"
     >
-      <Modal ref="allJobsModal" removeFromDomOnClose>
+      <Modal ref="allJobsModal" removeFromDomOnClose :aria-label="t('All jobs')">
         <template #trigger>
           <DropdownMenuItem class="af-background-jobs-all-trigger">
             <template #icon>

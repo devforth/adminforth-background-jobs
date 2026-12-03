@@ -12,7 +12,7 @@
           <!-- a button, not a row click, so the job details open from the keyboard as well -->
           <button
             type="button"
-            class="font-medium text-left hover:underline focus-visible:underline focus:outline-none"
+            class="af-background-jobs-all-name rounded-sm font-medium text-left hover:underline focus:outline-none focus-visible:ring-[3px] focus-visible:ring-lightFocusRing dark:focus-visible:ring-darkFocusRing"
             @click="openJobInfo(item.id)"
           >
             {{ item.name }}
@@ -32,7 +32,7 @@
         </template>
       </Table>
     </div>
-    <Modal ref="jobInfoModal" removeFromDomOnClose>
+    <Modal ref="jobInfoModal" removeFromDomOnClose :aria-label="selectedJob?.name">
       <JobInfoPopup v-if="selectedJob" :job="selectedJob" :meta="meta" :closeModal="() => jobInfoModal!.close()" />
     </Modal>
   </div>
