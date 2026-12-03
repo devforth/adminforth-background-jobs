@@ -30,7 +30,18 @@
         </template>
       </Button>
     </template>
-    <JobsList :jobs="jobs" :meta="meta" />
+    <JobsList :jobs="visibleJobs" :meta="meta" />
+    <div
+      v-if="jobs.length"
+      class="mt-1 border-t border-lightDialogBreakLine pt-1 dark:border-darkDialogBreakLine"
+    >
+      <DropdownMenuItem class="af-background-jobs-all-link" :to="allJobsRoute">
+        <template #icon>
+          <IconList />
+        </template>
+        {{ t('All jobs') }}
+      </DropdownMenuItem>
+    </div>
   </DropdownMenu>
 </template>
 
@@ -39,11 +50,12 @@
 <script setup lang="ts">
   import type { AdminUser } from 'adminforth';
   import { onMounted, onUnmounted, ref, computed, watch } from 'vue';
-  import { Button, DropdownMenu, Spinner } from '@/afcl';
-  import { IconLayers } from '@iconify-prerendered/vue-lucide';
+  import { Button, DropdownMenu, DropdownMenuItem, Spinner } from '@/afcl';
+  import { IconLayers, IconList } from '@iconify-prerendered/vue-lucide';
   import { useI18n } from 'vue-i18n';
   import JobsList from './JobsList.vue';
   import type { IJob } from './utils';
+  import { isJobCancellable } from './utils';
   import { callAdminForthApi } from '@/utils';
   import websocket from '@/websocket';
   import { useAdminforth } from '@/adminforth';
@@ -54,9 +66,13 @@
   const props = defineProps<{
     meta: {
       pluginInstanceId: string;
+      resourceId: string;
+      startedByField: string;
     };
     adminUser: AdminUser;
   }>();
+
+  const FINISHED_JOBS_IN_LIST = 5;
 
   const isDropdownOpen = ref(false);
   const jobs = ref<IJob[]>([]);
@@ -69,9 +85,19 @@
   });
 
   // queued jobs are pending work as well, so they are shown in the badge together with the running ones
-  const activeJobs = computed(() => {
-    return jobs.value.filter((job: IJob) => job.status === 'IN_PROGRESS' || job.status === 'QUEUED');
-  })
+  const activeJobs = computed(() => jobs.value.filter(isJobCancellable));
+
+  // a job finished while the list is open stays at its place in `jobs`, so it becomes the first finished one
+  const visibleJobs = computed(() => [
+    ...activeJobs.value,
+    ...jobs.value.filter((job) => !isJobCancellable(job)).slice(0, FINISHED_JOBS_IN_LIST),
+  ]);
+
+  const allJobsRoute = computed(() => ({
+    name: 'resource-list',
+    params: { resourceId: props.meta.resourceId },
+    query: { [`filter__${props.meta.startedByField}__eq`]: JSON.stringify(props.adminUser.pk) },
+  }));
 
   const isAlLeastOneJobRunning = computed(() => {
     return activeJobs.value.length > 0;

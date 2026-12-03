@@ -125,6 +125,8 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       file: this.componentPath('NavbarJobs.vue'),
       meta: {
         pluginInstanceId: this.pluginInstanceId,
+        resourceId: this.getResourceId(),
+        startedByField: this.options.startedByField,
       }
     });
 
