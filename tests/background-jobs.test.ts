@@ -23,7 +23,9 @@ const adminforthMock = vi.hoisted(() => {
     Filters: {
       AND: (...subFilters: any[]) => ({ operator: 'AND', subFilters }),
       EQ: (field: string, value: any) => ({ field, operator: 'EQ', value }),
+      IS_EMPTY: (field: string) => ({ field, operator: 'IS_EMPTY' }),
       IS_NOT_EMPTY: (field: string) => ({ field, operator: 'IS_NOT_EMPTY' }),
+      OR: (...subFilters: any[]) => ({ operator: 'OR', subFilters }),
     },
     Sorts: {
       ASC: (field: string) => ({ direction: 'ASC', field }),
@@ -124,6 +126,12 @@ function matchesFilter(record: Record<string, any>, filter?: MockFilter): boolea
   }
   if (filter.operator === 'AND') {
     return (filter.subFilters || []).every((subFilter) => matchesFilter(record, subFilter));
+  }
+  if (filter.operator === 'OR') {
+    return (filter.subFilters || []).some((subFilter) => matchesFilter(record, subFilter));
+  }
+  if (filter.operator === 'IS_EMPTY') {
+    return record[filter.field!] == null || record[filter.field!] === '';
   }
   if (filter.operator === 'IS_NOT_EMPTY') {
     return record[filter.field!] != null && record[filter.field!] !== '';
@@ -373,20 +381,22 @@ describe('BackgroundJobsPlugin job processing', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith('/background-jobs-task-update/job-1', {
       status: 'IN_PROGRESS',
       taskIndex: 0,
-    });
+    }, expect.any(Function));
     expect(adminforth.websocket.publish).toHaveBeenCalledWith('/background-jobs-task-state-update/job-1/result', {
       fieldName: 'result',
       jobId,
       taskIndex: 0,
       value: 2,
-    });
+    }, expect.any(Function));
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ jobId, progress: 100 }),
+      expect.any(Function),
     );
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ jobId, status: 'DONE' }),
+      expect.any(Function),
     );
   });
 
@@ -433,12 +443,12 @@ describe('BackgroundJobsPlugin job processing', () => {
       fieldName: 'error',
       jobId,
       value: 'task exploded',
-    });
+    }, expect.any(Function));
     expect(adminforth.websocket.publish).toHaveBeenCalledWith('/background-jobs-task-update/job-1', {
       error: 'task exploded',
       status: 'FAILED',
       taskIndex: 1,
-    });
+    }, expect.any(Function));
   });
 
   it('reprocesses tasks added by beforeJobFinish before finalizing the job', async () => {
@@ -689,6 +699,7 @@ describe('BackgroundJobsPlugin job processing', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ error: 'finish callback exploded', jobId, status: 'DONE_WITH_ERRORS' }),
+      expect.any(Function),
     );
   });
 
@@ -707,6 +718,7 @@ describe('BackgroundJobsPlugin job processing', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ jobId, status: 'DONE' }),
+      expect.any(Function),
     );
   });
 
@@ -737,12 +749,14 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ jobId, name: 'Queued job', progress: 0, status: 'QUEUED' }),
+      expect.any(Function),
     );
     // nothing else of that handler is running, so the queue starts the job right away
     expect(resource.records.get(jobId)).toMatchObject({ status: 'IN_PROGRESS' });
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ createdAt: expect.any(String), jobId, name: 'Queued job', status: 'IN_PROGRESS' }),
+      expect.any(Function),
     );
 
     await eventually(() => expect(startedTasks).toEqual(['only']));
@@ -783,6 +797,7 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ jobId: queuedJobId, status: 'QUEUED' }),
+      expect.any(Function),
     );
     expect(startedTasks).toEqual(['running']);
 
@@ -926,6 +941,7 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith(
       '/background-jobs-job-update',
       expect.objectContaining({ jobId: secondJobId, status: 'IN_PROGRESS' }),
+      expect.any(Function),
     );
 
     release('second');
@@ -1272,7 +1288,7 @@ describe('BackgroundJobsPlugin public job and task APIs', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith('/background-jobs-task-update/job-delete', {
       status: 'DELETED',
       taskIndex: 1,
-    });
+    }, expect.any(Function));
   });
 
   it('validates delete task preconditions', async () => {
@@ -1311,7 +1327,7 @@ describe('BackgroundJobsPlugin public job and task APIs', () => {
       fieldName: 'step/status',
       jobId: 'job-state',
       value: 'done',
-    });
+    }, expect.any(Function));
   });
 
   it('keeps atomic job state updates exclusive when the job finishes while an update is running', async () => {
@@ -1452,24 +1468,6 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
           status: 'IN_PROGRESS',
         },
         {
-          createdAt: '2026-06-11T00:00:00.000Z',
-          customComponent: undefined,
-          finishedAt: null,
-          id: 'job-other-user',
-          name: 'Other user job',
-          progress: 0,
-          status: 'IN_PROGRESS',
-        },
-        {
-          createdAt: '2026-06-11T00:00:00.000Z',
-          customComponent: undefined,
-          finishedAt: null,
-          id: 'job-terminal',
-          name: 'Terminal job',
-          progress: 0,
-          status: 'DONE',
-        },
-        {
           createdAt: '2026-06-10T00:00:00.000Z',
           customComponent: undefined,
           finishedAt: null,
@@ -1517,7 +1515,7 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith('/background-jobs-job-update', {
       jobId: 'job-user-new',
       status: 'CANCELLED',
-    });
+    }, expect.any(Function));
 
     await expect(
       endpoints.get('POST /plugin/test-plugin/cancel-job')({
@@ -1544,12 +1542,13 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
       ok: true,
     });
 
+    // a job of another user looks like a missing one, a job started without a user is seen by everyone
     await expect(
       endpoints.get('POST /plugin/get-background-job-info')({
         adminUser: { pk: 'user-1' },
         body: { jobId: 'job-other-user' },
       }),
-    ).resolves.toMatchObject({ job: { id: 'job-other-user', name: 'Other user job' }, ok: true });
+    ).resolves.toEqual({ message: 'Job with id job-other-user not found.', ok: false });
     await expect(
       endpoints.get('POST /plugin/get-background-job-info')({
         adminUser: { pk: 'user-1' },
@@ -1561,22 +1560,34 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
         adminUser: { pk: 'user-1' },
         body: { jobId: 'job-other-user' },
       }),
-    ).resolves.toEqual({ ok: true });
+    ).resolves.toEqual({ message: 'Job with id job-other-user not found.', ok: false });
+    expect(resource.records.get('job-other-user')).toMatchObject({ status: 'IN_PROGRESS' });
     await expect(
       endpoints.get('POST /plugin/test-plugin/get-tasks')({
         adminUser: { pk: 'user-2' },
         body: { jobId: 'job-user-new', limit: 2, offset: 0 },
       }),
-    ).resolves.toMatchObject({
-      data: {
-        tasks: [
-          { state: { input: 1 }, status: 'DONE' },
-          { state: { input: 2 }, status: 'SCHEDULED' },
-        ],
-        total: 3,
-      },
-      ok: true,
-    });
+    ).resolves.toEqual({ message: 'Job not found', ok: false });
+  });
+
+  it('publishes job updates only to the user who started the job, and updates of a job without a user to everyone', async () => {
+    const { adminforth, plugin, resource } = await createHarness();
+    plugin.registerTaskHandler({ handler: async () => {}, jobHandlerName: 'handler' });
+
+    const userJobId = await plugin.startNewJob('User job', { pk: 'user-1' } as any, [{ state: {} }], 'handler');
+    const publicJobId = await plugin.startNewJob('Public job', null, [{ state: {} }], 'handler');
+    await eventually(() => expect(resource.records.get(publicJobId)).toMatchObject({ status: 'DONE' }));
+
+    const receivers = (jobId: string) => adminforth.websocket.publish.mock.calls
+      .filter(([topic, data]: any[]) => topic === '/background-jobs-job-update' && data.jobId === jobId)
+      .map(([, , filterUsers]: any[]) => filterUsers);
+    for (const filterUsers of receivers(userJobId)) {
+      await expect(filterUsers({ pk: 'user-1' })).resolves.toBe(true);
+      await expect(filterUsers({ pk: 'user-2' })).resolves.toBe(false);
+    }
+    for (const filterUsers of receivers(publicJobId)) {
+      await expect(filterUsers({ pk: 'user-2' })).resolves.toBe(true);
+    }
   });
 
   it('reports lost task storage when the level db of a finished job was deleted', async () => {

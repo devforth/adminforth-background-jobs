@@ -330,8 +330,30 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     delete this.levelDbInstances[jobId];
   }
 
+  // a job is seen by the user who started it, a job started without a user by everyone
+  private canSeeJob(job: Record<string, any>, adminUser: AdminUser): boolean {
+    const startedBy = job[this.options.startedByField];
+    return startedBy == null || startedBy === adminUser.pk;
+  }
+
+  private publishToJobViewers(topic: string, jobId: string, data: Record<string, any>) {
+    let job: Promise<Record<string, any> | null> | undefined;
+    this.adminforth.websocket.publish(topic, data, async (adminUser: AdminUser) => {
+      // publish is not awaited by the callers, so a rejection here would be unhandled
+      try {
+        // the job is read once per publish, and only when someone is subscribed to the topic
+        job ??= this.getJobById(jobId);
+        const record = await job;
+        return !!record && this.canSeeJob(record, adminUser);
+      } catch (error) {
+        afLogger.error(`Failed to check who can see job ${jobId}, the update is not sent: ${error}`);
+        return false;
+      }
+    });
+  }
+
   private publishJobStateField(jobId: string, fieldName: string, value: any) {
-    this.adminforth.websocket.publish(`/background-jobs-state-update/${jobId}/${encodeStateFieldName(fieldName)}`, {
+    this.publishToJobViewers(`/background-jobs-state-update/${jobId}/${encodeStateFieldName(fieldName)}`, jobId, {
       jobId,
       fieldName,
       value,
@@ -339,16 +361,21 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   }
 
   private publishJobUpdate(data: Record<string, any>) {
-    this.adminforth.websocket.publish('/background-jobs-job-update', data);
+    this.publishToJobViewers('/background-jobs-job-update', data.jobId, data);
   }
 
   private async getJobById(jobId: string | number): Promise<Record<string, any> | null> {
     return this.adminforth.resource(this.getResourceId()).get(Filters.EQ(this.getResourcePk(), jobId));
   }
 
+  private async getJobOfUser(jobId: string | number, adminUser: AdminUser): Promise<Record<string, any> | null> {
+    const job = await this.getJobById(jobId);
+    return job && this.canSeeJob(job, adminUser) ? job : null;
+  }
+
   private publishTaskStateFields(jobId: string, taskIndex: number, state: Record<string, any>) {
     for (const [fieldName, value] of Object.entries(state)) {
-      this.adminforth.websocket.publish(`/background-jobs-task-state-update/${jobId}/${encodeStateFieldName(fieldName)}`, {
+      this.publishToJobViewers(`/background-jobs-task-state-update/${jobId}/${encodeStateFieldName(fieldName)}`, jobId, {
         jobId,
         taskIndex,
         fieldName,
@@ -709,7 +736,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     // running workers address their task by its index, so the task is only marked as deleted and keeps its
     // index, removing it would shift the following tasks under the workers which are processing them
     await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'DELETED');
-    this.adminforth.websocket.publish(`/background-jobs-task-update/${jobId}`, { taskIndex, status: 'DELETED' });
+    this.publishToJobViewers(`/background-jobs-task-update/${jobId}`, jobId, { taskIndex, status: 'DELETED' });
   }
 
   private async getUnfinishedTasksFromLevelDb(levelDb: Level): Promise<indexedTaskType[]> {
@@ -815,7 +842,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       }
 
       await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'IN_PROGRESS');
-      this.adminforth.websocket.publish(`/background-jobs-task-update/${jobId}`, { taskIndex, status: "IN_PROGRESS" });
+      this.publishToJobViewers(`/background-jobs-task-update/${jobId}`, jobId, { taskIndex, status: "IN_PROGRESS" });
 
       //handling the task 
       try {
@@ -823,7 +850,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
 
         //Set task status to completed in level db
         await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'DONE');
-        this.adminforth.websocket.publish(`/background-jobs-task-update/${jobId}`, { taskIndex, status: "DONE" });
+        this.publishToJobViewers(`/background-jobs-task-update/${jobId}`, jobId, { taskIndex, status: "DONE" });
       } catch (error: any) {
         const errorMessage = error?.message || 'Unknown error';
         afLogger.error(`Error in handling task ${taskIndex} of job ${jobId}: ${errorMessage}`, );
@@ -832,7 +859,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         const taskState = await this.getLevelDbTaskStateField(jobLevelDb, taskIndex.toString());
         await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), { ...taskState, error: errorMessage });
         await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'FAILED');
-        this.adminforth.websocket.publish(`/background-jobs-task-update/${jobId}`, { taskIndex, status: "FAILED", error: errorMessage });
+        this.publishToJobViewers(`/background-jobs-task-update/${jobId}`, jobId, { taskIndex, status: "FAILED", error: errorMessage });
         return;
       } finally {
         //Update progress
@@ -1162,10 +1189,11 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     server.endpoint({
       method: 'POST',
       path: `/plugin/${this.pluginInstanceId}/get-list-of-jobs`,
-      handler: async () => {
+      handler: async ({ adminUser }) => {
         const resourcePk = this.getResourcePk();
         const listOfJobs = await this.adminforth.resource(this.resourceConfig.resourceId).list(
-          Filters.IS_NOT_EMPTY(resourcePk),
+          // the same rule as canSeeJob
+          Filters.OR(Filters.EQ(this.options.startedByField, adminUser.pk), Filters.IS_EMPTY(this.options.startedByField)),
           100,
           0,
           Sorts.DESC(this.options.createdAtField),
@@ -1190,11 +1218,11 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       method: 'POST',
       path: `/plugin/get-background-job-info`,
       request_schema: jobIdBodySchema,
-      handler: async ({ body }) => {
+      handler: async ({ adminUser, body }) => {
         const data = body as z.infer<typeof jobIdBodySchema>;
         const jobId = data.jobId;
 
-        const job = await this.getJobById(jobId);
+        const job = await this.getJobOfUser(jobId, adminUser);
         if (!job) {
           return { ok: false, message: `Job with id ${jobId} not found.` };
         }
@@ -1218,10 +1246,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       path: `/plugin/${this.pluginInstanceId}/cancel-job`,
       agent: { requiresHumanApproval: true },
       request_schema: jobIdBodySchema,
-      handler: async ({ body }) => {
+      handler: async ({ adminUser, body }) => {
         const data = body as z.infer<typeof jobIdBodySchema>;
         const jobId = data.jobId;
-        const currentJob = await this.getJobById(jobId);
+        const currentJob = await this.getJobOfUser(jobId, adminUser);
         if (!currentJob) {
           return { ok: false, message: `Job with id ${jobId} not found.` };
         }
@@ -1265,10 +1293,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       method: 'POST',
       path: `/plugin/${this.pluginInstanceId}/get-tasks`,
       request_schema: getTasksBodySchema,
-      handler: async ({ body }) => {
+      handler: async ({ adminUser, body }) => {
         const data = body as z.infer<typeof getTasksBodySchema>;
         const { jobId, limit, offset, fieldsToReturn } = data;
-        const job = await this.getJobById(jobId);
+        const job = await this.getJobOfUser(jobId, adminUser);
         if (!job) {
           return { ok: false, message: 'Job not found' };
         }
