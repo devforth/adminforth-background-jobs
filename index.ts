@@ -12,6 +12,11 @@ const jobIdBodySchema = z.object({
   jobId: z.union([z.string(), z.number()]),
 }).strict();
 
+const getJobsPageBodySchema = z.object({
+  limit: z.number().int().positive().max(100),
+  offset: z.number().int().nonnegative(),
+}).strict();
+
 const getTasksBodySchema = z.object({
   jobId: z.union([z.string(), z.number()]),
   limit: z.number().int().positive().max(100),
@@ -125,8 +130,6 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       file: this.componentPath('NavbarJobs.vue'),
       meta: {
         pluginInstanceId: this.pluginInstanceId,
-        resourceId: this.getResourceId(),
-        startedByField: this.options.startedByField,
       }
     });
 
@@ -339,6 +342,23 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   private canSeeJob(job: Record<string, any>, adminUser: AdminUser): boolean {
     const startedBy = job[this.options.startedByField];
     return startedBy == null || startedBy === adminUser.pk;
+  }
+
+  // the same rule as canSeeJob, for resource queries
+  private visibleToUserFilter(adminUser: AdminUser) {
+    return Filters.OR(Filters.EQ(this.options.startedByField, adminUser.pk), Filters.IS_EMPTY(this.options.startedByField));
+  }
+
+  private toListJob(job: Record<string, any>) {
+    return {
+      id: job[this.getResourcePk()],
+      name: job[this.options.nameField],
+      createdAt: job[this.options.createdAtField],
+      finishedAt: job[this.options.finishedAtField] || null,
+      status: job[this.options.statusField],
+      progress: job[this.options.progressField],
+      customComponent: this.jobCustomComponents[job[this.options.jobHandlerField]],
+    };
   }
 
   private publishToJobViewers(topic: string, jobId: string, data: Record<string, any>) {
@@ -1195,10 +1215,8 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       method: 'POST',
       path: `/plugin/${this.pluginInstanceId}/get-list-of-jobs`,
       handler: async ({ adminUser }) => {
-        const resourcePk = this.getResourcePk();
         const resource = this.adminforth.resource(this.getResourceId());
-        // the same rule as canSeeJob
-        const visibleToUser = Filters.OR(Filters.EQ(this.options.startedByField, adminUser.pk), Filters.IS_EMPTY(this.options.startedByField));
+        const visibleToUser = this.visibleToUserFilter(adminUser);
         const [activeJobs, finishedJobs] = await Promise.all([
           resource.list(
             Filters.AND(visibleToUser, Filters.IN(this.options.statusField, ACTIVE_JOB_STATUSES)),
@@ -1214,18 +1232,23 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
           ),
         ]);
 
-        const jobsToReturn = [...activeJobs, ...finishedJobs].map(job => {
-          return {
-            id: job[resourcePk],
-            name: job[this.options.nameField],
-            createdAt: job[this.options.createdAtField],
-            finishedAt: job[this.options.finishedAtField] || null,
-            status: job[this.options.statusField],
-            progress: job[this.options.progressField],
-            customComponent: this.jobCustomComponents[job[this.options.jobHandlerField]],
-          }
-        });
-        return { jobs: jobsToReturn };
+        return { jobs: [...activeJobs, ...finishedJobs].map(job => this.toListJob(job)) };
+      }
+    });
+
+    server.endpoint({
+      method: 'POST',
+      path: `/plugin/${this.pluginInstanceId}/get-jobs-page`,
+      request_schema: getJobsPageBodySchema,
+      handler: async ({ adminUser, body }) => {
+        const { limit, offset } = body as z.infer<typeof getJobsPageBodySchema>;
+        const resource = this.adminforth.resource(this.getResourceId());
+        const visibleToUser = this.visibleToUserFilter(adminUser);
+        const [jobs, total] = await Promise.all([
+          resource.list(visibleToUser, limit, offset, Sorts.DESC(this.options.createdAtField)),
+          resource.count(visibleToUser),
+        ]);
+        return { data: jobs.map(job => this.toListJob(job)), total };
       }
     });
 

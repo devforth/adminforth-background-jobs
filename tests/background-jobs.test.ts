@@ -164,6 +164,9 @@ function createMockResource(initialRecords: Record<string, any>[] = []) {
       records.set(id, createdRecord);
       return { createdRecord, ok: true };
     }),
+    count: vi.fn(async (filter?: MockFilter) => {
+      return Array.from(records.values()).filter((record) => matchesFilter(record, filter)).length;
+    }),
     get: vi.fn(async (filter: MockFilter) => {
       return Array.from(records.values()).find((record) => matchesFilter(record, filter)) || null;
     }),
@@ -1600,6 +1603,27 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
     expect(listJobs.jobs.map((job: any) => job.id)).toEqual([
       'active-new', 'active-old', 'done-1', 'done-2', 'done-3', 'done-4', 'done-5',
     ]);
+  });
+
+  it('pages all jobs of the user newest first with the total', async () => {
+    const { plugin } = await createHarness([
+      seedJob({ createdAt: '2026-05-01T00:00:00.000Z', id: 'job-01', status: 'DONE' }),
+      seedJob({ createdAt: '2026-05-02T00:00:00.000Z', id: 'job-02', status: 'DONE' }),
+      seedJob({ createdAt: '2026-05-03T00:00:00.000Z', id: 'job-03' }),
+      seedJob({ createdAt: '2026-05-04T00:00:00.000Z', id: 'other-user-job', startedBy: 'user-2' }),
+    ]);
+    const endpoints = new Map<string, any>();
+    plugin.setupEndpoints({
+      endpoint: (definition: any) => endpoints.set(`${definition.method} ${definition.path}`, definition.handler),
+    } as any);
+
+    const page = await endpoints.get('POST /plugin/test-plugin/get-jobs-page')({
+      adminUser: { pk: 'user-1' },
+      body: { limit: 1, offset: 1 },
+    });
+
+    expect(page.data.map((job: any) => job.id)).toEqual(['job-02']);
+    expect(page.total).toBe(3);
   });
 
   it('publishes job updates only to the user who started the job, and updates of a job without a user to everyone', async () => {
