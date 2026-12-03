@@ -23,6 +23,7 @@ const adminforthMock = vi.hoisted(() => {
     Filters: {
       AND: (...subFilters: any[]) => ({ operator: 'AND', subFilters }),
       EQ: (field: string, value: any) => ({ field, operator: 'EQ', value }),
+      IN: (field: string, value: any[]) => ({ field, operator: 'IN', value }),
       IS_EMPTY: (field: string) => ({ field, operator: 'IS_EMPTY' }),
       IS_NOT_EMPTY: (field: string) => ({ field, operator: 'IS_NOT_EMPTY' }),
       OR: (...subFilters: any[]) => ({ operator: 'OR', subFilters }),
@@ -135,6 +136,9 @@ function matchesFilter(record: Record<string, any>, filter?: MockFilter): boolea
   }
   if (filter.operator === 'IS_NOT_EMPTY') {
     return record[filter.field!] != null && record[filter.field!] !== '';
+  }
+  if (filter.operator === 'IN') {
+    return filter.value.includes(record[filter.field!]);
   }
   return record[filter.field!] === filter.value;
 }
@@ -1568,6 +1572,34 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
         body: { jobId: 'job-user-new', limit: 2, offset: 0 },
       }),
     ).resolves.toEqual({ message: 'Job not found', ok: false });
+  });
+
+  it('lists all active jobs of the user first and only the 5 last finished ones', async () => {
+    const finishedJobs = [1, 2, 3, 4, 5, 6, 7].map((n) => seedJob({
+      createdAt: `2026-05-0${n}T00:00:00.000Z`,
+      // done-1 finished last
+      finishedAt: `2026-07-0${8 - n}T00:00:00.000Z`,
+      id: `done-${n}`,
+      status: 'DONE',
+    }));
+    const { plugin } = await createHarness([
+      seedJob({ createdAt: '2026-01-01T00:00:00.000Z', id: 'active-old', status: 'QUEUED' }),
+      seedJob({ createdAt: '2026-06-01T00:00:00.000Z', id: 'active-new', status: 'IN_PROGRESS' }),
+      ...finishedJobs,
+      seedJob({ id: 'other-user-active', startedBy: 'user-2', status: 'IN_PROGRESS' }),
+    ]);
+    const endpoints = new Map<string, any>();
+    plugin.setupEndpoints({
+      endpoint: (definition: any) => endpoints.set(`${definition.method} ${definition.path}`, definition.handler),
+    } as any);
+
+    const listJobs = await endpoints.get('POST /plugin/test-plugin/get-list-of-jobs')({
+      adminUser: { pk: 'user-1' },
+    });
+
+    expect(listJobs.jobs.map((job: any) => job.id)).toEqual([
+      'active-new', 'active-old', 'done-1', 'done-2', 'done-3', 'done-4', 'done-5',
+    ]);
   });
 
   it('publishes job updates only to the user who started the job, and updates of a job without a user to everyone', async () => {
