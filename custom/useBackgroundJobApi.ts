@@ -8,8 +8,7 @@ export const useBackgroundJobApi = defineStore('jobInfo', () => {
   const isOpened = ref(false);
   const adminforth = useAdminforth();
 
-  async function openJobInfoPopup(jobId: string) {
-    if (!jobId) return null;
+  async function fetchJobInfo(jobId: string) {
     try {
       const res = await callAdminForthApi({
         path: `/plugin/get-background-job-info`,
@@ -18,18 +17,24 @@ export const useBackgroundJobApi = defineStore('jobInfo', () => {
       });
 
       if (res && res.ok) {
-        currentJob.value = res.job;
-        isOpened.value = true;
         return res.job;
-      } else {
-        adminforth.alert({ variant: 'danger', message: res?.message || 'Failed to load job info' });
-        return null;
       }
+      adminforth.alert({ variant: 'danger', message: res?.message || 'Failed to load job info' });
     } catch (e) {
       console.error('OpenJobInfoPopup error', e);
       adminforth.alert({ variant: 'danger', message: 'Failed to load job info' });
-      return null;
     }
+    return null;
+  }
+
+  async function openJobInfoPopup(jobId: string) {
+    if (!jobId) return null;
+    const job = await fetchJobInfo(jobId);
+    if (job) {
+      currentJob.value = job;
+      isOpened.value = true;
+    }
+    return job;
   }
 
   function setIsOpened(value: boolean) {
@@ -47,6 +52,7 @@ export const useBackgroundJobApi = defineStore('jobInfo', () => {
   return {
     currentJob,
     isOpened,
+    fetchJobInfo,
     openJobInfoPopup,
     setIsOpened,
     clearCurrentJob,

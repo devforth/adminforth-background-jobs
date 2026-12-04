@@ -1,8 +1,9 @@
 <template>
   <Tooltip v-if="state">
-    <span class="af-background-job-state flex items-center" :class="state.class" role="img" :aria-label="state.label">
+    <span class="af-background-job-state flex items-center gap-1.5" :class="state.class" role="img" :aria-label="state.label">
       <Spinner v-if="currentStatus === 'IN_PROGRESS'" class="w-4 h-4" aria-hidden="true" />
       <component v-else :is="state.icon" class="w-4 h-4" aria-hidden="true" />
+      <span v-if="showLabel" aria-hidden="true">{{ state.label }}</span>
     </span>
     <template #tooltip>
       <p class="max-w-64 break-all">
@@ -29,6 +30,7 @@
     job?: IJob;
     status?: Status;
     error?: string;
+    showLabel?: boolean;
   }>();
 
   const MUTED = 'text-lightInputIconColor dark:text-darkInputIconColor';

@@ -30,7 +30,23 @@
         </template>
       </Button>
     </template>
-    <JobsList :jobs="jobs" :meta="meta" />
+    <JobsList :jobs="visibleJobs" :meta="meta" />
+    <div
+      v-if="jobs.length"
+      class="mt-1 border-t border-lightDialogBreakLine pt-1 dark:border-darkDialogBreakLine"
+    >
+      <Modal ref="allJobsModal" removeFromDomOnClose :aria-label="t('All jobs')">
+        <template #trigger>
+          <DropdownMenuItem class="af-background-jobs-all-trigger">
+            <template #icon>
+              <IconList />
+            </template>
+            {{ t('All jobs') }}
+          </DropdownMenuItem>
+        </template>
+        <AllJobsPopup :meta="meta" :closeModal="() => allJobsModal!.close()" />
+      </Modal>
+    </div>
   </DropdownMenu>
 </template>
 
@@ -39,11 +55,13 @@
 <script setup lang="ts">
   import type { AdminUser } from 'adminforth';
   import { onMounted, onUnmounted, ref, computed, watch } from 'vue';
-  import { Button, DropdownMenu, Spinner } from '@/afcl';
-  import { IconLayers } from '@iconify-prerendered/vue-lucide';
+  import { Button, DropdownMenu, DropdownMenuItem, Modal, Spinner } from '@/afcl';
+  import { IconLayers, IconList } from '@iconify-prerendered/vue-lucide';
   import { useI18n } from 'vue-i18n';
   import JobsList from './JobsList.vue';
+  import AllJobsPopup from './AllJobsPopup.vue';
   import type { IJob } from './utils';
+  import { isJobCancellable } from './utils';
   import { callAdminForthApi } from '@/utils';
   import websocket from '@/websocket';
   import { useAdminforth } from '@/adminforth';
@@ -58,7 +76,10 @@
     adminUser: AdminUser;
   }>();
 
+  const FINISHED_JOBS_IN_LIST = 5;
+
   const isDropdownOpen = ref(false);
+  const allJobsModal = ref<InstanceType<typeof Modal> | null>(null);
   const jobs = ref<IJob[]>([]);
   let unsubscribeJobUpdates: (() => void) | undefined;
 
@@ -69,9 +90,13 @@
   });
 
   // queued jobs are pending work as well, so they are shown in the badge together with the running ones
-  const activeJobs = computed(() => {
-    return jobs.value.filter((job: IJob) => job.status === 'IN_PROGRESS' || job.status === 'QUEUED');
-  })
+  const activeJobs = computed(() => jobs.value.filter(isJobCancellable));
+
+  // a job finished while the list is open stays at its place in `jobs`, so it becomes the first finished one
+  const visibleJobs = computed(() => [
+    ...activeJobs.value,
+    ...jobs.value.filter((job) => !isJobCancellable(job)).slice(0, FINISHED_JOBS_IN_LIST),
+  ]);
 
   const isAlLeastOneJobRunning = computed(() => {
     return activeJobs.value.length > 0;
