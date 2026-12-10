@@ -1223,6 +1223,28 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     });
   });
 
+  it('finishes a resumed job with errors instead of DONE when its task storage was lost', async () => {
+    const { plugin, resource } = await createHarness([
+      seedJob({ id: 'job-lost', jobHandler: 'lost', status: 'IN_PROGRESS' }),
+    ]);
+    const handler = vi.fn();
+    const onAllTasksDone = vi.fn();
+    const beforeJobFinish = vi.fn();
+    plugin.registerTaskHandler({ beforeJobFinish, handler, jobHandlerName: 'lost', onAllTasksDone });
+
+    await (plugin as any).processAllUnfinishedJobs();
+
+    await eventually(() => {
+      expect(resource.records.get('job-lost')).toMatchObject({
+        state: { error: 'Tasks data of this job is lost: its task storage was not found' },
+        status: 'DONE_WITH_ERRORS',
+      });
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(beforeJobFinish).not.toHaveBeenCalled();
+    expect(onAllTasksDone).not.toHaveBeenCalled();
+  });
+
   it('rejects an invalid concurrencyLimit', async () => {
     const { plugin } = await createHarness();
 

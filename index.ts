@@ -28,6 +28,7 @@ type TaskStatus = 'SCHEDULED' | 'IN_PROGRESS' | 'DONE' | 'FAILED' | 'DELETED';
 type JobStatus = 'QUEUED' | 'IN_PROGRESS' | 'DONE' | 'DONE_WITH_ERRORS' | 'CANCELLED';
 const TERMINAL_JOB_STATUSES: JobStatus[] = ['DONE', 'DONE_WITH_ERRORS', 'CANCELLED'];
 const ACTIVE_JOB_STATUSES: JobStatus[] = ['QUEUED', 'IN_PROGRESS'];
+const TASKS_STORAGE_LOST_ERROR = 'Tasks data of this job is lost: its task storage was not found';
 // the jobs list is for watching active jobs, the rest of the history is on the jobs resource page
 const FINISHED_JOBS_IN_LIST = 5;
 const DEFAULT_PARALLEL_LIMIT = 3;
@@ -1063,6 +1064,12 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     const jobRunContext = knownJobRunContext || this.buildJobRunContext(jobHandlerName);
     if (!jobRunContext) {
       afLogger.error(`No handler registered for jobHandler ${jobHandlerName}. Cannot process unfinished tasks for job ${jobId}.`);
+      return;
+    }
+    // `_meta:count` is written when the job is created, so without it the LevelDB of the job was lost
+    // (e.g. levelDbPath outside a volume) and an empty task list must not finish the job as DONE
+    if (!await jobLevelDb.get('_meta:count')) {
+      await this.handleJobProcessingFailure(jobId, jobHandlerName, new Error(TASKS_STORAGE_LOST_ERROR));
       return;
     }
     const unfinishedTasks: taskType[] = [];
