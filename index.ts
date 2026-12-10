@@ -880,7 +880,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       } catch (error: any) {
         const errorMessage = error?.message || 'Unknown error';
         afLogger.error(`Error in handling task ${taskIndex} of job ${jobId}: ${errorMessage}`, );
-        await this.setJobStateField(jobId, 'error', errorMessage);
+        await this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage));
         // persist the error inside the task state so it is returned when tasks are fetched later
         const taskState = await this.getLevelDbTaskStateField(jobLevelDb, taskIndex.toString());
         await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), { ...taskState, error: errorMessage });

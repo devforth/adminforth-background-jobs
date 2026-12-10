@@ -1429,6 +1429,41 @@ describe('BackgroundJobsPlugin public job and task APIs', () => {
     expect(maxActiveUpdates).toBe(1);
     expect(await plugin.getJobStateField(jobId, 'counter')).toBe(2);
   });
+
+  it('waits for a running atomic job state update before storing the error of a failed task', async () => {
+    const { plugin, resource } = await createHarness();
+    const taskGate = createDeferred();
+    plugin.registerTaskHandler({
+      handler: async () => {
+        await taskGate.promise;
+        throw new Error('task exploded');
+      },
+      jobHandlerName: 'fail-during-update',
+    });
+    const jobId = await plugin.startNewJob('Fail during update', { pk: 'user-1' } as any, [{ state: {} }], 'fail-during-update');
+
+    const updateStarted = createDeferred();
+    const updateGate = createDeferred();
+    let errorSeenInsideUpdate: unknown;
+    const update = plugin.updateJobFieldsAtomically(jobId, async () => {
+      updateStarted.resolve();
+      await updateGate.promise;
+      errorSeenInsideUpdate = await plugin.getJobStateField(jobId, 'error');
+    });
+    await updateStarted.promise;
+
+    taskGate.resolve();
+    await eventually(() => expect(adminforthMock.afLogger.error).toHaveBeenCalledWith(expect.stringContaining('task exploded')));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    updateGate.resolve();
+    await update;
+
+    expect(errorSeenInsideUpdate).toBeUndefined();
+    await eventually(() => expect(resource.records.get(jobId)).toMatchObject({
+      state: { error: 'task exploded' },
+      status: 'DONE_WITH_ERRORS',
+    }));
+  });
 });
 
 describe('BackgroundJobsPlugin REST endpoint handlers', () => {
