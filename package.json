@@ -4,6 +4,9 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/background-jobs/",
   "repository": {
     "type": "git",
@@ -29,12 +32,12 @@
   "license": "MIT",
   "description": "Background jobs plugin for AdminForth to run and manage long tasks from resources",
   "devDependencies": {
-    "@types/node": "latest",
-    "adminforth": "^4.7.3",
-    "semantic-release": "^24.2.1",
+    "@types/node": "^22.20.7",
+    "adminforth": "^4.28.3",
+    "semantic-release": "^25.0.9",
     "semantic-release-slack-bot": "^4.0.2",
-    "typescript": "^5.7.3",
-    "vitest": "^4.1.8"
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   },
   "release": {
     "plugins": [
@@ -58,8 +61,8 @@
     "@vueuse/core": "^14.2.1",
     "async-mutex": "^0.5.0",
     "level": "^10.0.0",
-    "p-limit": "^7.3.0",
-    "zod": "^4.3.6"
+    "p-limit": "^7.3.3",
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "adminforth": "^4.7.3"
