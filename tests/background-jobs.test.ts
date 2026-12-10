@@ -1362,6 +1362,16 @@ describe('BackgroundJobsPlugin public job and task APIs', () => {
     );
   });
 
+  it('keeps the stored task when writing its new status fails', async () => {
+    const { plugin } = await createHarness([seedJob({ id: 'job-crash' })]);
+    seedTasks('job-crash', [{ state: { input: 1 }, status: 'IN_PROGRESS' }]);
+    const levelDb = await (plugin as any).getLevelDbForTheJob('job-crash');
+    vi.spyOn(levelMock.Level.prototype, 'put').mockRejectedValueOnce(new Error('process crashed'));
+
+    await expect((plugin as any).setLevelDbTaskStatusField(levelDb, '0', 'DONE')).rejects.toThrow('process crashed');
+    expect(readTask('job-crash', 0)).toEqual({ state: { input: 1 }, status: 'IN_PROGRESS' });
+  });
+
   it('reads and writes job state fields', async () => {
     const { adminforth, plugin, resource } = await createHarness([seedJob({ id: 'job-state', state: { existing: true } })]);
 

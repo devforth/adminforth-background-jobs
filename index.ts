@@ -213,14 +213,12 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     //update record in level db with task id as key and new state as value
     this.touchLevelDb(levelDb);
     const status = await this.getLevelDbTaskStatusField(levelDb, taskId);
-    await levelDb.del(taskId);
     await levelDb.put(taskId, JSON.stringify({ state, status }));
   }
 
   private async setLevelDbTaskStatusField(levelDb: Level, taskId: string, status: TaskStatus) {
     this.touchLevelDb(levelDb);
     const state = await this.getLevelDbTaskStateField(levelDb, taskId);
-    await levelDb.del(taskId);
     await levelDb.put(taskId, JSON.stringify({ state, status }));
   }
 
