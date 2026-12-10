@@ -342,7 +342,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   // a job is seen by the user who started it, a job started without a user by everyone
   private canSeeJob(job: Record<string, any>, adminUser: AdminUser): boolean {
     const startedBy = job[this.options.startedByField];
-    return startedBy == null || startedBy === adminUser.pk;
+    return startedBy == null || String(startedBy) === String(adminUser.pk);
   }
 
   // the same rule as canSeeJob, for resource queries

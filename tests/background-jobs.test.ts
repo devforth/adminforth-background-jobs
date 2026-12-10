@@ -1668,6 +1668,23 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
     }
   });
 
+  it('shows a job to its owner with a numeric pk when started_by is stored as text', async () => {
+    const { plugin } = await createHarness([seedJob({ id: 'job-numeric-owner', startedBy: '7' })]);
+    const endpoints = new Map<string, any>();
+    plugin.setupEndpoints({
+      endpoint: vi.fn((definition: any) => {
+        endpoints.set(`${definition.method} ${definition.path}`, definition.handler);
+      }),
+    } as any);
+
+    await expect(
+      endpoints.get('POST /plugin/get-background-job-info')({
+        adminUser: { pk: 7 },
+        body: { jobId: 'job-numeric-owner' },
+      }),
+    ).resolves.toMatchObject({ ok: true, job: { id: 'job-numeric-owner' } });
+  });
+
   it('reports lost task storage when the level db of a finished job was deleted', async () => {
     const { plugin } = await createHarness([
       seedJob({
