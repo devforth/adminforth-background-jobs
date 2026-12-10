@@ -213,14 +213,12 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     //update record in level db with task id as key and new state as value
     this.touchLevelDb(levelDb);
     const status = await this.getLevelDbTaskStatusField(levelDb, taskId);
-    await levelDb.del(taskId);
     await levelDb.put(taskId, JSON.stringify({ state, status }));
   }
 
   private async setLevelDbTaskStatusField(levelDb: Level, taskId: string, status: TaskStatus) {
     this.touchLevelDb(levelDb);
     const state = await this.getLevelDbTaskStateField(levelDb, taskId);
-    await levelDb.del(taskId);
     await levelDb.put(taskId, JSON.stringify({ state, status }));
   }
 
@@ -312,7 +310,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       return;
     }
 
-    const idleFor = Date.now() - (this.levelDbLastAccessAt[jobId] ?? 0);
+    const idleFor = this.addTasksToRunningJob[jobId] ? 0 : Date.now() - (this.levelDbLastAccessAt[jobId] ?? 0);
     if (idleFor < LEVEL_DB_IDLE_CLOSE_MS) {
       // db was used after this timer was scheduled, so wait for the rest of the idle window
       this.scheduleLevelDbClose(jobId, LEVEL_DB_IDLE_CLOSE_MS - idleFor);
@@ -342,7 +340,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   // a job is seen by the user who started it, a job started without a user by everyone
   private canSeeJob(job: Record<string, any>, adminUser: AdminUser): boolean {
     const startedBy = job[this.options.startedByField];
-    return startedBy == null || startedBy === adminUser.pk;
+    return startedBy == null || String(startedBy) === String(adminUser.pk);
   }
 
   // the same rule as canSeeJob, for resource queries
@@ -880,7 +878,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       } catch (error: any) {
         const errorMessage = error?.message || 'Unknown error';
         afLogger.error(`Error in handling task ${taskIndex} of job ${jobId}: ${errorMessage}`, );
-        await this.setJobStateField(jobId, 'error', errorMessage);
+        await this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage));
         // persist the error inside the task state so it is returned when tasks are fetched later
         const taskState = await this.getLevelDbTaskStateField(jobLevelDb, taskIndex.toString());
         await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), { ...taskState, error: errorMessage });
