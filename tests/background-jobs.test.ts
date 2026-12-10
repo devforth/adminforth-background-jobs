@@ -710,6 +710,26 @@ describe('BackgroundJobsPlugin job processing', () => {
     );
   });
 
+  it('keeps the LevelDB of a job open while its task runs longer than the idle window without storage access', async () => {
+    const { plugin, resource } = await createHarness();
+    const gated = createGatedHandler();
+    plugin.registerTaskHandler({ handler: gated.handler, jobHandlerName: 'slow' });
+    const close = vi.spyOn(levelMock.Level.prototype, 'close');
+
+    const jobId = await plugin.startNewJob('Slow job', { pk: 'user-1' } as any, [{ state: { name: 'slow' } }], 'slow');
+    await eventually(() => expect(gated.startedTasks).toEqual(['slow']));
+
+    // the task has not touched storage for more than the 4 hour idle window
+    (plugin as any).levelDbLastAccessAt[jobId] = Date.now() - 5 * 60 * 60 * 1000;
+    await (plugin as any).closeLevelDbIfIdle(jobId);
+
+    expect(close).not.toHaveBeenCalled();
+    expect((plugin as any).levelDbInstances[jobId]).toBeDefined();
+
+    gated.release('slow');
+    await eventually(() => expect(resource.records.get(jobId)).toMatchObject({ status: 'DONE' }));
+  });
+
   it('publishes ownerless job updates to the public channel', async () => {
     const { adminforth, plugin, resource } = await createHarness();
     plugin.registerTaskHandler({ handler: async () => {}, jobHandlerName: 'public-job' });

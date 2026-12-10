@@ -312,7 +312,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       return;
     }
 
-    const idleFor = Date.now() - (this.levelDbLastAccessAt[jobId] ?? 0);
+    const idleFor = this.addTasksToRunningJob[jobId] ? 0 : Date.now() - (this.levelDbLastAccessAt[jobId] ?? 0);
     if (idleFor < LEVEL_DB_IDLE_CLOSE_MS) {
       // db was used after this timer was scheduled, so wait for the rest of the idle window
       this.scheduleLevelDbClose(jobId, LEVEL_DB_IDLE_CLOSE_MS - idleFor);
