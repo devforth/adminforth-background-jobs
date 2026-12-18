@@ -1219,6 +1219,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     server.endpoint({
       method: 'POST',
       path: `/plugin/${this.pluginInstanceId}/get-list-of-jobs`,
+      agent: {
+        onlyReadsData: true,
+        callsExternalServices: false,
+      },
       handler: async ({ adminUser }) => {
         const resource = this.adminforth.resource(this.getResourceId());
         const visibleToUser = this.visibleToUserFilter(adminUser);
@@ -1244,6 +1248,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     server.endpoint({
       method: 'POST',
       path: `/plugin/${this.pluginInstanceId}/get-jobs-page`,
+      agent: {
+        onlyReadsData: true,
+        callsExternalServices: false,
+      },
       request_schema: getJobsPageBodySchema,
       handler: async ({ adminUser, body }) => {
         const { limit, offset } = body as z.infer<typeof getJobsPageBodySchema>;
@@ -1260,6 +1268,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     server.endpoint({
       method: 'POST',
       path: `/plugin/get-background-job-info`,
+      agent: {
+        onlyReadsData: true,
+        callsExternalServices: false,
+      },
       request_schema: jobIdBodySchema,
       handler: async ({ adminUser, body }) => {
         const data = body as z.infer<typeof jobIdBodySchema>;
@@ -1287,7 +1299,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     server.endpoint({
       method: 'POST',
       path: `/plugin/${this.pluginInstanceId}/cancel-job`,
-      agent: { requiresHumanApproval: true },
+      agent: { requiresHumanApproval: true, idempotent: true, callsExternalServices: false },
       request_schema: jobIdBodySchema,
       handler: async ({ adminUser, body }) => {
         const data = body as z.infer<typeof jobIdBodySchema>;
@@ -1335,6 +1347,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     server.endpoint({
       method: 'POST',
       path: `/plugin/${this.pluginInstanceId}/get-tasks`,
+      agent: {
+        onlyReadsData: true,
+        callsExternalServices: false,
+      },
       request_schema: getTasksBodySchema,
       handler: async ({ adminUser, body }) => {
         const data = body as z.infer<typeof getTasksBodySchema>;
