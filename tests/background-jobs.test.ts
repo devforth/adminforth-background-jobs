@@ -1265,6 +1265,32 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     expect(onAllTasksDone).not.toHaveBeenCalled();
   });
 
+  it('finishes a job with errors when the process stopped before all its tasks were stored', async () => {
+    const { plugin, resource } = await createHarness();
+    plugin.registerTaskHandler({ handler: vi.fn(), jobHandlerName: 'interrupted' });
+    const createTaskRecord = (plugin as any).createLevelDbTaskRecord.bind(plugin);
+    vi.spyOn(plugin as any, 'createLevelDbTaskRecord').mockImplementation(async (...args) => {
+      return args[1] === '0' ? createTaskRecord(...args) : new Promise(() => {});
+    });
+    void plugin.startNewJob('Interrupted', { pk: 'user-1' } as any, [{ state: {} }, { state: {} }], 'interrupted');
+    await eventually(() => expect(readTask('job-1', 0)).toBeDefined());
+
+    const { plugin: restartedPlugin, resource: restartedResource } = await createHarness([...resource.records.values()]);
+    restartedPlugin.registerTaskHandler({ handler: vi.fn(), jobHandlerName: 'interrupted' });
+    await (restartedPlugin as any).processAllUnfinishedJobs();
+
+    await eventually(() => expect(restartedResource.records.get('job-1')).toMatchObject({ status: 'DONE_WITH_ERRORS' }));
+  });
+
+  it('only logs a database error of the startup resume, so it can not crash the process', async () => {
+    const { adminforth, plugin, resource } = await createHarness();
+    resource.list.mockRejectedValueOnce(new Error('db is restarting'));
+
+    await plugin.validateConfigAfterDiscover(adminforth as any, resourceConfig as any);
+
+    await eventually(() => expect(adminforthMock.afLogger.error).toHaveBeenCalledWith(expect.stringContaining('db is restarting')));
+  });
+
   it('rejects an invalid concurrencyLimit', async () => {
     const { plugin } = await createHarness();
 
@@ -1473,6 +1499,26 @@ describe('BackgroundJobsPlugin public job and task APIs', () => {
       state: { error: 'task exploded' },
       status: 'DONE_WITH_ERRORS',
     }));
+  });
+
+  it('keeps an atomic job state update which runs while the whole job fails', async () => {
+    const { plugin, resource } = await createHarness([seedJob({ state: { tokens: 1 } })]);
+    const updateStarted = createDeferred();
+    const updateGate = createDeferred();
+    const update = plugin.updateJobFieldsAtomically('seed-job', async () => {
+      const tokens = await plugin.getJobStateField('seed-job', 'tokens');
+      updateStarted.resolve();
+      await updateGate.promise;
+      await resource.update('seed-job', { state: { tokens: tokens + 1 } });
+    });
+    await updateStarted.promise;
+
+    const failure = (plugin as any).handleJobProcessingFailure('seed-job', 'handler', new Error('job exploded'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    updateGate.resolve();
+    await Promise.all([update, failure]);
+
+    expect(resource.records.get('seed-job')).toMatchObject({ state: { tokens: 2, error: 'job exploded' }, status: 'DONE_WITH_ERRORS' });
   });
 });
 

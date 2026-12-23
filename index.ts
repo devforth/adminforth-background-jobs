@@ -539,13 +539,13 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       // while it has no tasks yet and finish it right away, leaving the tasks written after that unprocessed
       //create a level db instance for the job with name as jobId
       const jobLevelDb = await this.getLevelDbForTheJob(createdRecord[this.getResourcePk()]);
-      await jobLevelDb.put('_meta:count', `${tasks.length}`);
       const limit2 = pLimit(parrallelLimit);
       const createTaskRecordsPromises = tasks.map((task, index) => {
         return limit2(() => this.createLevelDbTaskRecord(jobLevelDb, index.toString(), task.state));
       });
 
       await Promise.all(createTaskRecordsPromises);
+      await jobLevelDb.put('_meta:count', `${tasks.length}`);
       return { createdRecord, initialStatus, jobLevelDb };
     });
     const jobId = createdRecord[this.getResourcePk()];
@@ -1029,7 +1029,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
           return null;
         }
 
-        await this.setJobStateField(jobId, 'error', errorMessage);
+        await this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage));
         const finishedAt = new Date().toISOString();
         await this.adminforth.resource(this.getResourceId()).update(jobId, {
           [this.options.statusField]: 'DONE_WITH_ERRORS',
@@ -1208,7 +1208,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
 
     //Add temp delay to make sure, that all resources active. Probably should be fixed
     await new Promise(resolve => setTimeout(resolve, 1000));
-    this.processAllUnfinishedJobs();
+    this.processAllUnfinishedJobs().catch((e) => afLogger.error(`Failed to resume background jobs: ${e}`));
   }
 
   instanceUniqueRepresentation(pluginOptions: any) : string {
