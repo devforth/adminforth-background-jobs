@@ -1655,6 +1655,7 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
     expect(adminforth.websocket.publish).toHaveBeenCalledWith('/background-jobs-job-update', {
       jobId: 'job-user-new',
       status: 'CANCELLED',
+      finishedAt: expect.any(String),
     }, expect.any(Function));
 
     await expect(

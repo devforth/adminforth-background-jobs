@@ -876,7 +876,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'DONE');
         this.publishToJobViewers(`/background-jobs-task-update/${jobId}`, jobId, { taskIndex, status: "DONE" });
       } catch (error: any) {
-        const errorMessage = error?.message || 'Unknown error';
+        const errorMessage = error?.message || (typeof error === 'string' && error) || 'Unknown error';
         afLogger.error(`Error in handling task ${taskIndex} of job ${jobId}: ${errorMessage}`, );
         await this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage));
         // persist the error inside the task state so it is returned when tasks are fetched later
@@ -1326,6 +1326,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
             this.publishJobUpdate({
               jobId,
               status: 'CANCELLED',
+              finishedAt: (new Date()).toISOString(),
             });
             return { ok: true };
           }));
