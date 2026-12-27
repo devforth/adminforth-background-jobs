@@ -1780,6 +1780,56 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
     }
   });
 
+  it('sends the updates of a job in the order they were published', async () => {
+    const { adminforth, plugin, resource } = await createHarness([seedJob({ id: 'job-1' }), seedJob({ id: 'job-2' })]);
+    const sent: any[] = [];
+    adminforth.websocket.publish.mockImplementation(async (topic: string, data: any, filterUsers: any) => {
+      // a topic without viewers is done at once
+      if (data.fieldName === 'unwatched' || await filterUsers({ pk: 'user-1' })) {
+        sent.push([data.jobId, data.value]);
+      }
+    });
+    const get = resource.get.getMockImplementation()!;
+    const delays = [30, 10, 0];
+    resource.get.mockImplementation(async (filter: any) => {
+      await new Promise((resolve) => setTimeout(resolve, delays.shift() ?? 0));
+      return get(filter);
+    });
+
+    const publish = (jobId: string, fieldName: string, value: number) => (plugin as any).publishJobStateField(jobId, fieldName, value);
+    publish('job-1', 'progress', 1);
+    publish('job-1', 'unwatched', 2);
+    publish('job-1', 'progress', 3);
+    publish('job-2', 'progress', 4);
+    await eventually(() => expect(sent).toHaveLength(4));
+
+    expect(sent).toEqual([['job-1', 2], ['job-2', 4], ['job-1', 1], ['job-1', 3]]);
+    await eventually(() => expect((plugin as any).unsentJobUpdates.size).toBe(0));
+  });
+
+  it('sends later updates of a job when a read for an earlier one does not answer', async () => {
+    const { adminforth, plugin } = await createHarness([seedJob({ id: 'job-1' })]);
+    const sent: any[] = [];
+    adminforth.websocket.publish.mockImplementation(async (_topic: string, data: any, filterUsers: any) => {
+      if (await filterUsers({ pk: 'user-1' })) {
+        sent.push(data.value);
+      }
+    });
+    vi.spyOn(plugin as any, 'getJobById').mockReturnValueOnce(new Promise(() => {}));
+    vi.useFakeTimers();
+    try {
+      for (const value of [1, 2, 3]) {
+        (plugin as any).publishJobStateField('job-1', 'progress', value);
+      }
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(sent).toEqual([2, 3]);
+      expect((plugin as any).unsentJobUpdates.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('shows a job to its owner with a numeric pk when started_by is stored as text', async () => {
     const { plugin } = await createHarness([seedJob({ id: 'job-numeric-owner', startedBy: '7' })]);
     const endpoints = new Map<string, any>();

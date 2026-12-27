@@ -33,6 +33,8 @@ const TASKS_STORAGE_LOST_ERROR = 'Tasks data of this job is lost: its task stora
 const FINISHED_JOBS_IN_LIST = 5;
 const DEFAULT_PARALLEL_LIMIT = 3;
 const DEFAULT_CONCURRENCY_LIMIT = 1;
+// an update whose database read does not answer must not hold back all later updates of the job
+const MAX_WAIT_FOR_EARLIER_UPDATES_MS = 5000;
 const LEVEL_DB_IDLE_CLOSE_MS = 1000 * 60 * 60 * 4; // 4 hours
 type setStateFieldParams = {
   (fieldName: string, value: any): Promise<void>;
@@ -360,20 +362,40 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     };
   }
 
+  private unsentJobUpdates = new Map<string, Promise<void>>();
+
   private publishToJobViewers(topic: string, jobId: string, data: Record<string, any>) {
     let job: Promise<Record<string, any> | null> | undefined;
-    this.adminforth.websocket.publish(topic, data, async (adminUser: AdminUser) => {
+    const earlierUpdates = this.unsentJobUpdates.get(String(jobId));
+    const published = this.adminforth.websocket.publish(topic, data, async (adminUser: AdminUser) => {
       // publish is not awaited by the callers, so a rejection here would be unhandled
       try {
         // the job is read once per publish, and only when someone is subscribed to the topic
         job ??= this.getJobById(jobId);
         const record = await job;
+        await earlierUpdates;
         return !!record && this.canSeeJob(record, adminUser);
       } catch (error) {
         afLogger.error(`Failed to check who can see job ${jobId}, the update is not sent: ${error}`);
         return false;
       }
     });
+    // an update without viewers is done at once, so the next one waits for all earlier updates of the job and not only for the last
+    let timer: ReturnType<typeof setTimeout>;
+    const updates = Promise.race([
+      Promise.allSettled([earlierUpdates, published]).then(([, result]) => {
+        if (result.status === 'rejected') {
+          afLogger.error(`Failed to publish an update of job ${jobId}: ${result.reason}`);
+        }
+      }),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, MAX_WAIT_FOR_EARLIER_UPDATES_MS); }),
+    ]).then(() => {
+      clearTimeout(timer);
+      if (this.unsentJobUpdates.get(String(jobId)) === updates) {
+        this.unsentJobUpdates.delete(String(jobId));
+      }
+    });
+    this.unsentJobUpdates.set(String(jobId), updates);
   }
 
   private publishJobStateField(jobId: string, fieldName: string, value: any) {
