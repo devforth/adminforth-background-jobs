@@ -1,9 +1,9 @@
 <template>
-  <div class="af-background-job-popup flex flex-col w-full sm:min-w-[28rem] max-w-3xl">
-    <div class="flex items-start gap-3 px-5 py-4 border-b border-lightDialogBreakLine dark:border-darkDialogBreakLine">
+  <div class="af-background-job-popup flex flex-col w-full sm:min-w-112 max-w-3xl">
+    <div class="flex items-start gap-3 px-5 py-4 border-b border-border">
       <div class="flex flex-col gap-0.5 min-w-0 flex-1">
-        <h3 class="text-base font-semibold truncate text-lightDialogHeaderText dark:text-darkDialogHeaderText">{{ job.name }}</h3>
-        <div class="flex flex-wrap gap-x-3 text-xs text-lightInputIconColor dark:text-darkInputIconColor">
+        <h3 class="text-base font-semibold truncate text-text">{{ job.name }}</h3>
+        <div class="flex flex-wrap gap-x-3 text-xs text-text-muted">
           <Tooltip>
             <span>{{ t('Created:') }} {{ getTimeAgoString(new Date(job.createdAt)) }}</span>
             <template #tooltip>
@@ -23,14 +23,14 @@
       </Button>
     </div>
 
-    <div class="flex flex-col gap-4 px-5 py-4 text-sm text-lightDialogBodyText dark:text-darkDialogBodyText">
+    <div class="flex flex-col gap-4 px-5 py-4 text-sm text-text-body">
       <div class="flex flex-col gap-2">
         <div class="flex items-center justify-between gap-3">
-          <span class="flex items-center gap-2 font-medium text-lightDialogHeaderText dark:text-darkDialogHeaderText">
+          <span class="flex items-center gap-2 font-medium text-text">
             <StateToIcon :job="job" />
             {{ t('Progress') }}
           </span>
-          <span class="tabular-nums text-lightInputIconColor dark:text-darkInputIconColor">{{ job.progress }}%</span>
+          <span class="tabular-nums text-text-muted">{{ job.progress }}%</span>
         </div>
         <ProgressBar
           :current-value="parseInt(job.progress, 10)"
@@ -43,7 +43,7 @@
 
       <div
         v-if="tasksStorageLost"
-        class="flex items-start gap-2 p-3 rounded-default border border-lightWarningBorder bg-lightWarningSoft text-lightWarning dark:border-darkWarningBorder dark:bg-darkWarningSoft dark:text-darkWarning"
+        class="flex items-start gap-2 p-3 rounded-default border border-warning-border bg-warning-soft text-warning"
       >
         <IconTriangleAlert class="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
         <span>{{ t('Task details are no longer available: the task storage of this job was deleted.') }}</span>
@@ -63,7 +63,7 @@
 
     <div
       v-if="isJobCancellable(job)"
-      class="flex justify-end px-5 py-3 border-t rounded-b-xl border-lightDialogBreakLine bg-lightFormHeading dark:border-darkDialogBreakLine dark:bg-darkFormHeading"
+      class="flex justify-end px-5 py-3 border-t rounded-b-xl border-border bg-surface-subtle"
     >
       <Button type="button" variant="danger" @click="cancelJob">{{ t('Cancel job') }}</Button>
     </div>

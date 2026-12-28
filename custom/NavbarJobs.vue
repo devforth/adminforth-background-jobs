@@ -12,7 +12,7 @@
         type="button"
         variant="secondary"
         class="relative overflow-hidden"
-        :class="{ 'bg-lightButtonGroupActiveBackground hover:bg-lightButtonGroupActiveBackground dark:bg-darkButtonGroupActiveBackground dark:hover:bg-darkButtonGroupActiveBackground': isDropdownOpen }"
+        :class="{ 'bg-surface-fill hover:bg-surface-fill': isDropdownOpen }"
         :aria-expanded="isDropdownOpen"
       >
         <template v-if="isAlLeastOneJobRunning">
@@ -20,7 +20,7 @@
           <Spinner class="w-4 h-4" aria-hidden="true" />
           <span class="tabular-nums">{{ t('{count} running', { count: jobsCount }) }}</span>
           <span
-            class="absolute bottom-0 left-0 h-0.5 bg-lightPrimary transition-[width] duration-500 dark:bg-darkPrimary"
+            class="absolute bottom-0 left-0 h-0.5 bg-primary transition-[width] duration-500"
             :style="{ width: `${overallProgress}%` }"
           />
         </template>
@@ -33,7 +33,7 @@
     <JobsList :jobs="visibleJobs" :meta="meta" />
     <div
       v-if="jobs.length"
-      class="mt-1 border-t border-lightDialogBreakLine pt-1 dark:border-darkDialogBreakLine"
+      class="mt-1 border-t border-border pt-1"
     >
       <Modal ref="allJobsModal" removeFromDomOnClose :aria-label="t('All jobs')">
         <template #trigger>

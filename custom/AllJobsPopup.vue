@@ -1,7 +1,7 @@
 <template>
-  <div class="af-background-jobs-all-popup flex flex-col w-full sm:w-[48rem] max-w-full">
-    <div class="flex items-center gap-3 px-5 py-4 border-b border-lightDialogBreakLine dark:border-darkDialogBreakLine">
-      <h3 class="flex-1 text-base font-semibold text-lightDialogHeaderText dark:text-darkDialogHeaderText">{{ t('All jobs') }}</h3>
+  <div class="af-background-jobs-all-popup flex flex-col w-full sm:w-192 max-w-full">
+    <div class="flex items-center gap-3 px-5 py-4 border-b border-border">
+      <h3 class="flex-1 text-base font-semibold text-text">{{ t('All jobs') }}</h3>
       <Button type="button" variant="ghost" size="sm" iconOnly :aria-label="t('Close Modal')" @click="closeModal()">
         <IconX />
       </Button>
@@ -12,7 +12,7 @@
           <!-- a button, not a row click, so the job details open from the keyboard as well -->
           <button
             type="button"
-            class="af-background-jobs-all-name rounded-sm font-medium text-left hover:underline focus:outline-none focus-visible:ring-[3px] focus-visible:ring-lightFocusRing dark:focus-visible:ring-darkFocusRing"
+            class="af-background-jobs-all-name rounded-xs font-medium text-left hover:underline focus:outline-hidden focus-visible:ring-[3px] focus-visible:ring-ring"
             @click="openJobInfo(item.id)"
           >
             {{ item.name }}

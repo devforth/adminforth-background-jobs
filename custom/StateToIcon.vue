@@ -33,15 +33,15 @@
     showLabel?: boolean;
   }>();
 
-  const MUTED = 'text-lightInputIconColor dark:text-darkInputIconColor';
+  const MUTED = 'text-text-muted';
 
   const states = computed<Record<Status, { label: string; class: string; icon?: Component }>>(() => ({
-    SCHEDULED: { label: t('Scheduled'), icon: IconClock, class: 'text-lightPrimary dark:text-darkPrimary' },
+    SCHEDULED: { label: t('Scheduled'), icon: IconClock, class: 'text-primary' },
     QUEUED: { label: t('Queued'), icon: IconClock, class: MUTED },
     IN_PROGRESS: { label: t('In progress'), class: '' },
-    DONE: { label: t('Done'), icon: IconCircleCheck, class: 'text-lightSuccess dark:text-darkSuccess' },
-    DONE_WITH_ERRORS: { label: t('Done with errors'), icon: IconCircleAlert, class: 'text-lightWarning dark:text-darkWarning' },
-    FAILED: { label: t('Failed'), icon: IconCircleX, class: 'text-lightDanger dark:text-darkDanger' },
+    DONE: { label: t('Done'), icon: IconCircleCheck, class: 'text-success' },
+    DONE_WITH_ERRORS: { label: t('Done with errors'), icon: IconCircleAlert, class: 'text-warning' },
+    FAILED: { label: t('Failed'), icon: IconCircleX, class: 'text-danger' },
     CANCELLED: { label: t('Cancelled'), icon: IconBan, class: MUTED },
     DELETED: { label: t('Deleted'), icon: IconTrash2, class: MUTED },
   }));

@@ -1,7 +1,7 @@
 <template>
   <p
     v-if="!props.jobs.length"
-    class="px-3 py-6 text-center text-sm text-lightInputIconColor dark:text-darkInputIconColor"
+    class="px-3 py-6 text-center text-sm text-text-muted"
   >
     {{ t('No jobs yet') }}
   </p>
@@ -16,7 +16,7 @@
         <span class="flex flex-col gap-1.5">
           <span class="flex items-baseline justify-between gap-3">
             <span class="truncate font-medium">{{ job.name }}</span>
-            <span class="shrink-0 text-xs tabular-nums text-lightInputIconColor dark:text-darkInputIconColor">
+            <span class="shrink-0 text-xs tabular-nums text-text-muted">
               {{ getTimeAgoString(new Date(job.createdAt)) }}
             </span>
           </span>
@@ -39,7 +39,7 @@
               variant="ghost"
               size="sm"
               iconOnly
-              class="hover:text-lightDanger dark:hover:text-darkDanger"
+              class="hover:text-danger"
               :disabled="cancellingJobs[job.id]"
               :aria-label="t('Cancel job')"
               @click.stop.prevent="onCancelJob(job)"
