@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const adminforthMock = vi.hoisted(() => {
@@ -500,6 +503,32 @@ describe('BackgroundJobsPlugin job processing', () => {
     expect(resource.records.get(jobId)).toMatchObject({ progress: 100, status: 'DONE' });
   });
 
+  it('continues finishAttemptNumber of a resumed job, so beforeJobFinish does not add its tasks again', async () => {
+    const { plugin, resource } = await createHarness();
+    const addTasksOnce = (jobsPlugin: BackgroundJobsPlugin) => vi.fn(async ({ finishAttemptNumber, jobId }) => {
+      if (finishAttemptNumber === 1) {
+        await jobsPlugin.addNewTasksToExistingJob(jobId, [{ state: { name: 'added' } }]);
+      }
+    });
+    const { handler, release, startedTasks } = createGatedHandler();
+    plugin.registerTaskHandler({ beforeJobFinish: addTasksOnce(plugin), handler, jobHandlerName: 'continued' });
+    const jobId = await plugin.startNewJob('Continued', null, [{ state: { name: 'initial' } }], 'continued');
+    release('initial');
+    await eventually(() => expect(startedTasks).toEqual(['initial', 'added']));
+
+    // the process stops while the added task runs
+    const { plugin: restartedPlugin, resource: restartedResource } = await createHarness([...resource.records.values()]);
+    const beforeJobFinish = addTasksOnce(restartedPlugin);
+    const restartedHandler = vi.fn();
+    restartedPlugin.registerTaskHandler({ beforeJobFinish, handler: restartedHandler, jobHandlerName: 'continued' });
+    await (restartedPlugin as any).processAllUnfinishedJobs();
+
+    await eventually(() => expect(restartedResource.records.get(jobId)).toMatchObject({ status: 'DONE' }));
+    expect(beforeJobFinish.mock.calls.map(([status]) => status.finishAttemptNumber)).toEqual([2]);
+    expect(restartedHandler).toHaveBeenCalledTimes(1);
+    expect(getJobStore(jobId).get('_meta:count')).toBe('2');
+  });
+
   it('reprocesses a task at its LevelDB index after an earlier task is deleted', async () => {
     const { plugin, resource } = await createHarness();
     const handledInputs: string[] = [];
@@ -730,6 +759,28 @@ describe('BackgroundJobsPlugin job processing', () => {
     await eventually(() => expect(resource.records.get(jobId)).toMatchObject({ status: 'DONE' }));
   });
 
+  it('keeps all fields a task stores in parallel, and its final status when the handler does not await them', async () => {
+    const { plugin, resource } = await createHarness();
+    const handler = vi.fn(async ({ setTaskStateField }) => {
+      await Promise.all([setTaskStateField('a', 1), setTaskStateField('b', 2)]);
+      for (let i = 0; i < 5; i++) {
+        void setTaskStateField(`late${i}`, i);
+      }
+    });
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'handler' });
+
+    const jobId = await plugin.startNewJob('Parallel fields', { pk: 'user-1' } as any, [{ state: {} }], 'handler');
+
+    await eventually(() => {
+      expect(resource.records.get(jobId)).toMatchObject({ status: 'DONE' });
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(readTask(jobId, 0)).toEqual({
+      state: { a: 1, b: 2, late0: 0, late1: 1, late2: 2, late3: 3, late4: 4 },
+      status: 'DONE',
+    });
+  });
+
   it('publishes ownerless job updates to the public channel', async () => {
     const { adminforth, plugin, resource } = await createHarness();
     plugin.registerTaskHandler({ handler: async () => {}, jobHandlerName: 'public-job' });
@@ -747,6 +798,19 @@ describe('BackgroundJobsPlugin job processing', () => {
       expect.objectContaining({ jobId, status: 'DONE' }),
       expect.any(Function),
     );
+  });
+
+  it('stores tasks inside levelDbPath also without a slash at its end, and still finds jobs stored next to it', async () => {
+    const levelDbPath = path.join(mkdtempSync(path.join(tmpdir(), 'background-jobs-')), 'jobs');
+    mkdirSync(`${levelDbPath}job_old`);
+    const plugin = new BackgroundJobsPlugin({ ...options, levelDbPath });
+
+    await (plugin as any).getLevelDbForTheJob('old');
+    await (plugin as any).getLevelDbForTheJob('new');
+
+    expect(levelMock.Level.stores.has(`${levelDbPath}job_old`)).toBe(true);
+    expect(levelMock.Level.stores.has(path.join(levelDbPath, 'job_new'))).toBe(true);
+    rmSync(path.dirname(levelDbPath), { recursive: true });
   });
 
   it('rejects a job start when no task handler is registered', async () => {
@@ -1010,6 +1074,31 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     });
   });
 
+  it('finishes a job whose key is 0 when its task fails, and starts the next queued job', async () => {
+    const jobs = [
+      seedJob({ createdAt: '2026-06-11T00:00:00.000Z', id: 0, status: 'QUEUED' }),
+      seedJob({ createdAt: '2026-06-11T00:00:01.000Z', id: 1, status: 'QUEUED' }),
+    ];
+    const { plugin, resource } = await createHarness(jobs);
+    seedTasks('0', [{ state: { fail: true }, status: 'SCHEDULED' }]);
+    seedTasks('1', [{ state: {}, status: 'SCHEDULED' }]);
+    plugin.registerTaskHandler({
+      handler: async ({ getTaskStateField }) => {
+        if (await getTaskStateField('fail')) {
+          throw new Error('task exploded');
+        }
+      },
+      jobHandlerName: 'handler',
+    });
+
+    expect(await plugin.startQueuedJobs('handler')).toEqual([0]);
+
+    await eventually(() => {
+      expect(resource.records.get(0 as any)).toMatchObject({ state: { error: 'task exploded' }, status: 'DONE_WITH_ERRORS' });
+      expect(resource.records.get(1 as any)).toMatchObject({ status: 'DONE' });
+    });
+  });
+
   it('shares one queue between all job names of a handler', async () => {
     const { plugin, resource } = await createHarness();
     const { handler, release, startedTasks } = createGatedHandler();
@@ -1243,6 +1332,31 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     });
   });
 
+  it('does not resume on startup the jobs which this process has already started', async () => {
+    const { plugin, resource } = await createHarness([seedJob({ id: 'job-queued', jobHandler: 'early', status: 'QUEUED' })]);
+    seedTasks('job-queued', [{ state: { name: 'queued' }, status: 'SCHEDULED' }]);
+    const { handler, release, startedTasks } = createGatedHandler();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'early', concurrencyLimit: 2 });
+    await plugin.startNextQueuedJob('early');
+    const create = resource.create.getMockImplementation()!;
+    // the row is visible to the scan before startNewJob knows the id
+    resource.create.mockImplementationOnce(async (record) => {
+      const result = await create(record);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return result;
+    });
+    const started = plugin.startNewJob('Early', null, [{ state: { name: 'new' } }], 'early');
+    await eventually(() => expect(resource.records.size).toBe(2));
+
+    await (plugin as any).processAllUnfinishedJobs();
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(startedTasks.sort()).toEqual(['new', 'queued']);
+    release('new');
+    release('queued');
+  });
+
   it('finishes a resumed job with errors instead of DONE when its task storage was lost', async () => {
     const { plugin, resource } = await createHarness([
       seedJob({ id: 'job-lost', jobHandler: 'lost', status: 'IN_PROGRESS' }),
@@ -1263,6 +1377,38 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     expect(handler).not.toHaveBeenCalled();
     expect(beforeJobFinish).not.toHaveBeenCalled();
     expect(onAllTasksDone).not.toHaveBeenCalled();
+  });
+
+  it('resumes an unfinished job and starts its queue when the handler is registered after the startup', async () => {
+    const { plugin, resource } = await createHarness([
+      seedJob({ id: 'job-stuck', jobHandler: 'late', status: 'IN_PROGRESS' }),
+      seedJob({ id: 'job-waiting', jobHandler: 'late', status: 'QUEUED' }),
+      seedJob({ id: 'job-cancelled', jobHandler: 'late', status: 'IN_PROGRESS' }),
+    ]);
+    seedTasks('job-stuck', [{ state: { name: 'done' }, status: 'DONE' }, { state: { name: 'stuck' }, status: 'IN_PROGRESS' }]);
+    seedTasks('job-waiting', [{ state: { name: 'waiting' }, status: 'SCHEDULED' }]);
+    seedTasks('job-cancelled', [{ state: { name: 'cancelled' }, status: 'SCHEDULED' }]);
+    const endpoints = new Map<string, any>();
+    plugin.setupEndpoints({ endpoint: ({ handler, path }: any) => endpoints.set(path, handler) } as any);
+    const getJobInfo = () => endpoints.get('/plugin/get-background-job-info')({ adminUser: { pk: 'user-1' }, body: { jobId: 'job-stuck' } });
+
+    await (plugin as any).processAllUnfinishedJobs();
+    await eventually(() => expect(Object.keys((plugin as any).jobsWaitingForHandler.late)).toHaveLength(2));
+    expect((await getJobInfo()).job.state.error).toContain('the app has no handler late');
+    await resource.update('job-cancelled', { status: 'CANCELLED' });
+
+    const startedTasks: string[] = [];
+    const handler = vi.fn(async ({ getState }: any) => { startedTasks.push((await getState()).name); });
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'late' });
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'late' });
+
+    await eventually(() => {
+      expect(resource.records.get('job-stuck')).toMatchObject({ status: 'DONE' });
+      expect(resource.records.get('job-waiting')).toMatchObject({ status: 'DONE' });
+    });
+    expect(startedTasks).toEqual(['stuck', 'waiting']);
+    expect(resource.records.get('job-cancelled')).toMatchObject({ status: 'CANCELLED' });
+    expect((await getJobInfo()).job.state.error).toBeUndefined();
   });
 
   it('finishes a job with errors when the process stopped before all its tasks were stored', async () => {
@@ -1297,6 +1443,50 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     expect(() =>
       plugin.registerTaskHandler({ concurrencyLimit: 0, handler: vi.fn(), jobHandlerName: 'bad-limit' }),
     ).toThrow('concurrencyLimit for jobHandler bad-limit must be an integer greater than 0');
+  });
+});
+
+describe('BackgroundJobsPlugin when the database goes away', () => {
+  beforeEach(() => {
+    levelMock.Level.stores.clear();
+  });
+
+  it('pauses the running job, then finishes it and starts the next one', async () => {
+    const { plugin, resource } = await createHarness();
+    const { handler, release, startedTasks } = createGatedHandler();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'outage', parallelLimit: 1 });
+    const jobId = await plugin.startNewJob('First', null, [{ state: { name: 'one' } }, { state: { name: 'two' } }], 'outage');
+    const nextJobId = await plugin.startNewJob('Next', null, [{ state: { name: 'next' } }], 'outage', {}, { queued: true });
+    await eventually(() => expect(startedTasks).toEqual(['one']));
+
+    const realSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+      .mockImplementation(((callback: () => void, ms?: number) => realSetTimeout(callback, Math.min(ms ?? 0, 10))) as any);
+    const calls = [resource.get, resource.list, resource.update];
+    const working = calls.map((call) => call.getMockImplementation()!);
+    calls.forEach((call) => call.mockImplementation(async () => { throw new Error('connect ECONNREFUSED'); }));
+    ['one', 'two', 'next'].forEach(release);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(startedTasks).toEqual(['one']);
+    calls.forEach((call, index) => call.mockImplementation(working[index] as any));
+
+    await eventually(() => expect(resource.records.get(nextJobId)).toMatchObject({ status: 'DONE', progress: 100 }));
+    setTimeoutSpy.mockRestore();
+    expect(resource.records.get(jobId)).toMatchObject({ status: 'DONE', progress: 100 });
+    expect(startedTasks).toEqual(['one', 'two', 'next']);
+  });
+
+  it('resumes an unfinished job when its handler is registered during the outage', async () => {
+    const { plugin, resource } = await createHarness([seedJob({ id: 'job-stuck', jobHandler: 'late', status: 'IN_PROGRESS' })]);
+    seedTasks('job-stuck', [{ state: { name: 'stuck' }, status: 'IN_PROGRESS' }]);
+    await (plugin as any).processAllUnfinishedJobs();
+    await eventually(() => expect((plugin as any).jobsWaitingForHandler.late).toHaveLength(1));
+
+    resource.get.mockImplementationOnce(async () => { throw new Error('connect ECONNREFUSED'); });
+    plugin.registerTaskHandler({ handler: vi.fn(), jobHandlerName: 'late' });
+
+    await eventually(() => expect(resource.records.get('job-stuck')).toMatchObject({ status: 'DONE' }));
   });
 });
 
@@ -1396,6 +1586,24 @@ describe('BackgroundJobsPlugin public job and task APIs', () => {
 
     await expect((plugin as any).setLevelDbTaskStatusField(levelDb, '0', 'DONE')).rejects.toThrow('process crashed');
     expect(readTask('job-crash', 0)).toEqual({ state: { input: 1 }, status: 'IN_PROGRESS' });
+  });
+
+  it('keeps the task storage of a job until its record is deleted', async () => {
+    const { plugin, resource } = await createHarness([seedJob({ id: 'job-delete', status: 'DONE' })]);
+    const storage = await (plugin as any).getLevelDbForTheJob('job-delete');
+    const close = vi.spyOn(storage, 'close');
+    const { beforeSave = [], afterSave } = (plugin as any).resourceConfig.hooks.delete;
+    const params = { record: resource.records.get('job-delete'), recordId: 'job-delete' };
+
+    for (const hook of beforeSave) {
+      await hook(params);
+    }
+    expect(close).not.toHaveBeenCalled();
+
+    for (const hook of afterSave) {
+      await hook(params);
+    }
+    expect(close).toHaveBeenCalled();
   });
 
   it('reads and writes job state fields', async () => {

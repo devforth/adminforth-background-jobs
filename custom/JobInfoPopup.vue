@@ -30,7 +30,7 @@
             <StateToIcon :job="job" />
             {{ t('Progress') }}
           </span>
-          <span class="tabular-nums text-lightInputIconColor dark:text-darkInputIconColor">{{ job.progress }}%</span>
+          <span class="tabular-nums text-lightInputIconColor dark:text-darkInputIconColor">{{ parseInt(job.progress, 10) }}%</span>
         </div>
         <ProgressBar
           :current-value="parseInt(job.progress, 10)"
@@ -218,6 +218,28 @@ function handleJobUpdate(data: {
   }
 }
 
+// updates sent between the first read of the job and the subscriptions of this window never reach it
+async function refreshJob() {
+  const before = { ...props.job, state: { ...props.job.state } };
+  const job = await jobStore.fetchJobInfo(before.id);
+  if (!job) {
+    return;
+  }
+  // a field changed by an update during the request can be newer than the answer, so it is kept
+  handleJobUpdate({
+    jobId: job.id,
+    status: props.job.status === before.status ? job.status : undefined,
+    progress: props.job.progress === before.progress ? job.progress : undefined,
+    finishedAt: props.job.finishedAt === before.finishedAt ? job.finishedAt : undefined,
+    state: Object.fromEntries(
+      Object.entries(job.state ?? {}).filter(([fieldName]) => props.job.state?.[fieldName] === before.state[fieldName]),
+    ),
+  });
+}
+
+// the task details component subscribes later than this window, so the last state fields can be missed too
+watch(() => isJobCancellable(props.job), refreshJob);
+
 function subscribeToJobStateFields(fieldNames: string[]) {
   return createStateFieldSubscription(
     fieldNames,
@@ -291,7 +313,7 @@ watch(
       });
     }
   },
-  { immediate: true }
+  { immediate: true, once: true } // a later error is shown by the jobs menu when the job ends
 );
 
 onMounted(() => {
@@ -299,6 +321,7 @@ onMounted(() => {
   subscriptionCleanups.add(websocket.subscribe(taskStatusPath, handleTaskStatusUpdate));
 
   subscriptionCleanups.add(websocket.subscribe('/background-jobs-job-update', handleJobUpdate));
+  refreshJob();
 });
 
 onBeforeUnmount(() => {

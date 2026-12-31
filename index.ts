@@ -5,6 +5,8 @@ import { afLogger } from "adminforth";
 import pLimit from 'p-limit';
 import { Level } from 'level';
 import fs from 'fs/promises';
+import { existsSync } from 'fs';
+import path from 'path';
 import { Mutex } from 'async-mutex';
 import { z } from "zod";
 
@@ -107,7 +109,11 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   private jobQueueMutexes: Record<string, Mutex> = {};
   private jobTasksMutexes: Record<string, Mutex> = {};
   private addTasksToRunningJob: Record<string, (firstTaskIndex: number, tasks: taskType[]) => void> = {};
+  // jobs which could not continue because their handler was not registered yet, by handler name
+  private jobsWaitingForHandler: Record<string, Record<string, any>[]> = {};
   private deprecatedWarningsShown = new Set<string>();
+  // jobs this process started before it looks for unfinished ones on startup, they must not be resumed as well
+  private jobsStartedBeforeResume: Set<string> | null = new Set();
 
   constructor(options: PluginOptions) {
     super(options, import.meta.url);
@@ -159,12 +165,13 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     if (!this.resourceConfig.hooks.delete) {
       this.resourceConfig.hooks.delete = {};
     }
-    if (!this.resourceConfig.hooks.delete.beforeSave) {
-      this.resourceConfig.hooks.delete.beforeSave = [];
+    if (!this.resourceConfig.hooks.delete.afterSave) {
+      this.resourceConfig.hooks.delete.afterSave = [];
     }
-    this.resourceConfig.hooks.delete.beforeSave.push(async ({record, recordId}: {record: any, recordId: any}) => {
+    // runs after the record is deleted, so a refused delete keeps the tasks, and first, so an error of another hook can not skip it
+    this.resourceConfig.hooks.delete.afterSave.unshift(async ({record, recordId}: {record: any, recordId: any}) => {
 
-      const levelDbPath = `${this.options.levelDbPath || './background-jobs-dbs/'}job_${recordId}`;
+      const levelDbPath = this.getLevelDbPath(recordId);
       const jobLevelDb = this.levelDbInstances[recordId];
 
       //close level db instance if it's open and delete the level db folder for the job
@@ -180,7 +187,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       await fs.rm(levelDbPath, {
         recursive: true,
         force: true,
-      });
+      }).catch((error) => afLogger.error(`Failed to delete the task storage of job ${recordId}: ${error}`));
 
       return {ok: true};
     })
@@ -268,8 +275,15 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     return { failedTasks, succeededTasks };
   }
 
+  private getLevelDbPath(jobId: string): string {
+    const folder = this.options.levelDbPath || './background-jobs-dbs/';
+    // jobs stored by older versions are next to the folder when levelDbPath has no slash at the end
+    const oldPath = `${folder}job_${jobId}`;
+    return existsSync(oldPath) ? oldPath : path.join(folder, `job_${jobId}`);
+  }
+
   private async getLevelDbForTheJob(jobId: string): Promise<Level> {
-    const levelDbPath = `${this.options.levelDbPath || './background-jobs-dbs/'}job_${jobId}`;
+    const levelDbPath = this.getLevelDbPath(jobId);
     let jobLevelDb: Level;
     if (this.levelDbInstances[jobId]) {
       jobLevelDb = this.levelDbInstances[jobId];
@@ -293,7 +307,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
    */
   private touchLevelDb(levelDb: Level) {
     const jobId = this.levelDbJobIds.get(levelDb);
-    if (jobId) {
+    if (jobId !== undefined) {
       this.levelDbLastAccessAt[jobId] = Date.now();
     }
   }
@@ -414,6 +428,30 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     return this.adminforth.resource(this.getResourceId()).get(Filters.EQ(this.getResourcePk(), jobId));
   }
 
+  /**
+   * Repeats a database call until the database answers again, so an outage only pauses the jobs.
+   * A call which fails twice while the jobs can be read fails for its own reason, then its error is thrown.
+   */
+  private async waitForDatabase<T>(databaseCall: () => Promise<T>): Promise<T> {
+    let failedWhileReadable = false;
+    while (true) {
+      try {
+        return await databaseCall();
+      } catch (error) {
+        const isReadable = await this.adminforth.resource(this.getResourceId()).list([], 1).then(() => true, () => false);
+        if (isReadable && failedWhileReadable) {
+          throw error;
+        }
+        failedWhileReadable = isReadable;
+        afLogger.error(`Database call of background jobs failed, trying again: ${error instanceof Error ? error.message : String(error)}`);
+        if (!isReadable) {
+          // unref: a script which has closed its database connections must still end by itself
+          await new Promise(resolve => setTimeout(resolve, 5000).unref());
+        }
+      }
+    }
+  }
+
   private async getJobOfUser(jobId: string | number, adminUser: AdminUser): Promise<Record<string, any> | null> {
     const job = await this.getJobById(jobId);
     return job && this.canSeeJob(job, adminUser) ? job : null;
@@ -487,6 +525,28 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     } else {
       delete this.beforeJobFinishHandlers[jobHandlerName];
     }
+    this.resumeWaitingJobs(jobHandlerName).catch((e) => afLogger.error(`Failed to resume jobs of jobHandler ${jobHandlerName}: ${e}`));
+  }
+
+  private async resumeWaitingJobs(jobHandlerName: string) {
+    const waitingJobs = this.jobsWaitingForHandler[jobHandlerName];
+    if (!waitingJobs) {
+      return;
+    }
+    delete this.jobsWaitingForHandler[jobHandlerName];
+    for (const waitingJob of waitingJobs) {
+      const jobId = waitingJob[this.getResourcePk()];
+      const job = await this.waitForDatabase(() => this.getJobById(jobId));
+      // it can be cancelled or deleted while it waits
+      if (job?.[this.options.statusField] !== 'IN_PROGRESS') {
+        continue;
+      }
+      afLogger.info(`Processing unfinished job ${jobId}, its jobHandler ${jobHandlerName} is registered now.`);
+      this.runProcessingJobTasksFromStorage(job).catch((error) => {
+        void this.handleJobProcessingFailure(jobId, jobHandlerName, error);
+      });
+    }
+    await this.startQueuedJobsSafely(jobHandlerName);
   }
 
   public registerTaskDetailsComponent({
@@ -556,19 +616,30 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         throw new Error(`Failed to create a record for the job. Error: ${creationResult.error}`);
       }
       const createdRecord = creationResult.createdRecord as Record<string, any>;
+      this.jobsStartedBeforeResume?.add(String(createdRecord[this.getResourcePk()]));
 
       // tasks are stored before the queue mutex is released, otherwise startNextQueuedJob could take the QUEUED job
       // while it has no tasks yet and finish it right away, leaving the tasks written after that unprocessed
-      //create a level db instance for the job with name as jobId
-      const jobLevelDb = await this.getLevelDbForTheJob(createdRecord[this.getResourcePk()]);
-      const limit2 = pLimit(parrallelLimit);
-      const createTaskRecordsPromises = tasks.map((task, index) => {
-        return limit2(() => this.createLevelDbTaskRecord(jobLevelDb, index.toString(), task.state));
-      });
+      try {
+        //create a level db instance for the job with name as jobId
+        const jobLevelDb = await this.getLevelDbForTheJob(createdRecord[this.getResourcePk()]);
+        const limit2 = pLimit(parrallelLimit);
+        const createTaskRecordsPromises = tasks.map((task, index) => {
+          return limit2(() => this.createLevelDbTaskRecord(jobLevelDb, index.toString(), task.state));
+        });
 
-      await Promise.all(createTaskRecordsPromises);
-      await jobLevelDb.put('_meta:count', `${tasks.length}`);
-      return { createdRecord, initialStatus, jobLevelDb };
+        await Promise.all(createTaskRecordsPromises);
+        await jobLevelDb.put('_meta:count', `${tasks.length}`);
+        return { createdRecord, initialStatus, jobLevelDb };
+      } catch (error) {
+        // otherwise the job stays IN_PROGRESS with nobody running it and holds a concurrency slot of its queue
+        await this.adminforth.resource(this.getResourceId()).update(createdRecord[this.getResourcePk()], {
+          [this.options.statusField]: 'DONE_WITH_ERRORS',
+          [this.options.finishedAtField]: (new Date()).toISOString(),
+          [this.options.stateField]: { ...initialState, error: error instanceof Error ? error.message : String(error) },
+        });
+        throw error;
+      }
     });
     const jobId = createdRecord[this.getResourcePk()];
 
@@ -657,6 +728,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       const jobRunContext = this.buildJobRunContext(jobHandlerName);
       if (!jobRunContext) {
         afLogger.error(`No handler registered for jobHandler ${jobHandlerName}. Cannot start queued jobs for this jobHandler.`);
+        this.jobsWaitingForHandler[jobHandlerName] ??= [];
         return null;
       }
 
@@ -672,13 +744,14 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       }
 
       const jobId = oldestQueuedJob[this.getResourcePk()];
-      const updateResult = await this.adminforth.resource(this.getResourceId()).update(jobId, {
+      const updateResult = await this.waitForDatabase(() => this.adminforth.resource(this.getResourceId()).update(jobId, {
         [this.options.statusField]: 'IN_PROGRESS',
-      });
+      }));
       if (updateResult?.ok === false) {
         afLogger.error(`Failed to start queued job ${jobId}: ${updateResult.error}`);
         return null;
       }
+      this.jobsStartedBeforeResume?.add(String(jobId));
 
       this.publishJobUpdate({
         jobId,
@@ -708,7 +781,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     const startedJobIds: string[] = [];
     while (true) {
       const startedJobId = await this.startNextQueuedJob(jobHandlerName);
-      if (!startedJobId) {
+      if (startedJobId === null) {
         return startedJobIds;
       }
       startedJobIds.push(startedJobId);
@@ -720,7 +793,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       return;
     }
     try {
-      await this.startQueuedJobs(jobHandlerName);
+      await this.waitForDatabase(() => this.startQueuedJobs(jobHandlerName));
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       afLogger.error(`Failed to start queued jobs for jobHandler ${jobHandlerName}: ${errorMessage}`);
@@ -824,7 +897,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
 
     const progressMutex = new Mutex();
     const finishTask = (wasTaskSkipped: boolean = false) => progressMutex.runExclusive(async () => {
-      completedTasks = await this.handleFinishTask(completedTasks, totalTasks, jobId, wasTaskSkipped);
+      completedTasks = await this.waitForDatabase(() => this.handleFinishTask(completedTasks, totalTasks, jobId, wasTaskSkipped));
     });
 
     const taskHandler = async ( taskIndex: number, task: taskType ) => {
@@ -855,14 +928,18 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       const getState = async () => {
         return (await this.getLevelDbTaskStateField(jobLevelDb, taskIndex.toString()))!;
       }
+      // a write replaces the whole stored task, so writes of one task go one after another
+      const taskWriteMutex = new Mutex();
       const setTaskStateField: setStateFieldParams = async (fieldNameOrState: string | Record<string, any>, value?: any) => {
         if (typeof fieldNameOrState === 'string') {
-          const state = await getState();
-          const updatedState = {
-            ...state,
-            [fieldNameOrState]: value,
-          };
-          await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), updatedState);
+          await taskWriteMutex.runExclusive(async () => {
+            const state = await getState();
+            const updatedState = {
+              ...state,
+              [fieldNameOrState]: value,
+            };
+            await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), updatedState);
+          });
           this.publishTaskStateFields(jobId, taskIndex, { [fieldNameOrState]: value });
           return;
         }
@@ -871,7 +948,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
           'setTaskStateField-object',
           'BackgroundJobsPlugin: setTaskStateField(stateObject) is deprecated and will be removed soon. Use setTaskStateField(fieldName: string, value: any) instead. Use getState() when you need the full task state.',
         );
-        await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), fieldNameOrState);
+        await taskWriteMutex.runExclusive(() => this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), fieldNameOrState));
         this.publishTaskStateFields(jobId, taskIndex, fieldNameOrState);
       }
       const getTaskStateField: getStateFieldParams = async (fieldName?: string) => {
@@ -895,16 +972,18 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         await handleTask({ jobId, setTaskStateField, getTaskStateField, getState });
 
         //Set task status to completed in level db
-        await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'DONE');
+        await taskWriteMutex.runExclusive(() => this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'DONE'));
         this.publishToJobViewers(`/background-jobs-task-update/${jobId}`, jobId, { taskIndex, status: "DONE" });
       } catch (error: any) {
         const errorMessage = error?.message || (typeof error === 'string' && error) || 'Unknown error';
         afLogger.error(`Error in handling task ${taskIndex} of job ${jobId}: ${errorMessage}`, );
-        await this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage));
+        await this.waitForDatabase(() => this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage)));
         // persist the error inside the task state so it is returned when tasks are fetched later
-        const taskState = await this.getLevelDbTaskStateField(jobLevelDb, taskIndex.toString());
-        await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), { ...taskState, error: errorMessage });
-        await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'FAILED');
+        await taskWriteMutex.runExclusive(async () => {
+          const taskState = await this.getLevelDbTaskStateField(jobLevelDb, taskIndex.toString());
+          await this.setLevelDbTaskStateField(jobLevelDb, taskIndex.toString(), { ...taskState, error: errorMessage });
+          await this.setLevelDbTaskStatusField(jobLevelDb, taskIndex.toString(), 'FAILED');
+        });
         this.publishToJobViewers(`/background-jobs-task-update/${jobId}`, jobId, { taskIndex, status: "FAILED", error: errorMessage });
         return;
       } finally {
@@ -970,6 +1049,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     } else {
       const nextFinishAttemptNumber = finishAttemptNumber + 1;
       await this.triggerBeforeJobFinish(beforeJobFinish, jobLevelDb, jobId, nextFinishAttemptNumber);
+      if (beforeJobFinish) {
+        // stored after the callback, so when the process stops inside of it, it is called again with the same number
+        await jobLevelDb.put('_meta:finishAttemptNumber', `${nextFinishAttemptNumber}`);
+      }
 
       // the last scan and the terminal status write hold the job tasks mutex, so addNewTasksToExistingJob can not
       // store a task between them which nobody would process
@@ -984,10 +1067,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         }
         const allTasksDoneStatus = await this.getAllTasksDoneStatus(jobLevelDb);
         const finalStatus: JobStatus = allTasksDoneStatus.failedTasks === 0 ? 'DONE' : 'DONE_WITH_ERRORS';
-        await this.adminforth.resource(this.getResourceId()).update(jobId, {
+        await this.waitForDatabase(() => this.adminforth.resource(this.getResourceId()).update(jobId, {
           [this.options.statusField]: finalStatus,
           [this.options.finishedAtField]: (new Date()).toISOString(),
-        })
+        }))
         return { unfinishedTasksAfterFinishCallback, finalStatus };
       });
       if (unfinishedTasksAfterFinishCallback.length > 0) {
@@ -1007,7 +1090,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         this.cleanupJobMutexIfTerminalStatus(jobId, 'DONE');
         await this.triggerOnAllTasksDone(onAllTasksDone, jobLevelDb, jobId);
       } else {
-        const jobError = await this.getJobStateField(jobId, 'error');
+        const jobError = await this.waitForDatabase(() => this.getJobStateField(jobId, 'error'));
         this.publishJobUpdate({ jobId, status: 'DONE_WITH_ERRORS', finishedAt: (new Date()).toISOString(), error: jobError });
         this.cleanupJobMutexIfTerminalStatus(jobId, 'DONE_WITH_ERRORS');
         await this.triggerOnAllTasksDone(onAllTasksDone, jobLevelDb, jobId);
@@ -1017,7 +1100,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   }
 
   private async getLastJobStatus(jobId: string): Promise<string> {
-    const currentJobRecord = await this.adminforth.resource(this.getResourceId()).get(Filters.EQ(this.getResourcePk(), jobId));
+    const currentJobRecord = await this.waitForDatabase(() => this.adminforth.resource(this.getResourceId()).get(Filters.EQ(this.getResourcePk(), jobId)));
     const currentJobStatus = currentJobRecord[this.options.statusField];
     return currentJobStatus;
   }
@@ -1051,12 +1134,12 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
           return null;
         }
 
-        await this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage));
+        await this.waitForDatabase(() => this.updateJobFieldsAtomically(jobId, () => this.setJobStateField(jobId, 'error', errorMessage)));
         const finishedAt = new Date().toISOString();
-        await this.adminforth.resource(this.getResourceId()).update(jobId, {
+        await this.waitForDatabase(() => this.adminforth.resource(this.getResourceId()).update(jobId, {
           [this.options.statusField]: 'DONE_WITH_ERRORS',
           [this.options.finishedAtField]: finishedAt,
-        });
+        }));
         return finishedAt;
       });
       if (!finishedAt) {
@@ -1078,12 +1161,16 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     job: Record<string, any>,
     knownJobRunContext?: jobRunContext,
   ) {
+    if (this.addTasksToRunningJob[job[this.getResourcePk()]]) {
+      return; // started by this process while the startup waited for the database
+    }
     const jobId = job[this.getResourcePk()];
     const jobLevelDb = await this.getLevelDbForTheJob(jobId);
     const jobHandlerName = job[this.options.jobHandlerField];
     const jobRunContext = knownJobRunContext || this.buildJobRunContext(jobHandlerName);
     if (!jobRunContext) {
       afLogger.error(`No handler registered for jobHandler ${jobHandlerName}. Cannot process unfinished tasks for job ${jobId}.`);
+      (this.jobsWaitingForHandler[jobHandlerName] ??= []).push(job);
       return;
     }
     // `_meta:count` is written when the job is created, so without it the LevelDB of the job was lost
@@ -1119,6 +1206,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       jobLevelDb,
       jobId,
       jobRunContext,
+      Number(await jobLevelDb.get('_meta:finishAttemptNumber') ?? 0),
     );
 
   }
@@ -1161,7 +1249,8 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   }
 
   public async updateJobFieldsAtomically(jobId: string, updateFunction: () => Promise<void>) {
-    if (!jobId) {
+    // an integer key of the jobs table can be 0
+    if (jobId == null || jobId === '') {
       throw new Error('updateJobFieldsAtomically: jobId is required');
     }
     if (typeof updateFunction !== 'function') {
@@ -1190,9 +1279,15 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
   }
 
   private async processAllUnfinishedJobs() {
+    await this.waitForDatabase(() => this.adminforth.resource(this.getResourceId()).list([], 1));
     const resourceId = this.getResourceId();
     const unprocessedJobs = await this.adminforth.resource(resourceId).list(Filters.EQ(this.options.statusField, 'IN_PROGRESS'));
     for (const job of unprocessedJobs) {
+      // a job is stored and added to the set under this mutex
+      await this.getQueueMutex(job[this.options.jobHandlerField]).waitForUnlock();
+      if (this.jobsStartedBeforeResume?.has(String(job[this.getResourcePk()]))) {
+        continue;
+      }
       const jobName = job[this.options.nameField];
       afLogger.info(`Processing unfinished job with name ${jobName} on startup.`);
       this.runProcessingJobTasksFromStorage(job).catch((error) => {
@@ -1203,6 +1298,8 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         );
       });
     }
+
+    this.jobsStartedBeforeResume = null;
 
     // resumed jobs above are already IN_PROGRESS in the database, so they are counted as occupying a
     // concurrency slot and queued jobs are started only for queues which still have a free one
@@ -1303,13 +1400,18 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         if (!job) {
           return { ok: false, message: `Job with id ${jobId} not found.` };
         }
+        const jobHandlerName = job[this.options.jobHandlerField];
+        const isWaitingForHandler = job[this.options.statusField] === 'IN_PROGRESS'
+          && this.jobsWaitingForHandler[jobHandlerName]?.some((waitingJob) => waitingJob[this.getResourcePk()] === job[this.getResourcePk()]);
         const jobToReturn = {
           id: job[this.getResourcePk()],
           name: job[this.options.nameField],
           createdAt: job[this.options.createdAtField],
           finishedAt: job[this.options.finishedAtField] || null,
           status: job[this.options.statusField],
-          state: job[this.options.stateField],
+          state: isWaitingForHandler
+            ? { ...job[this.options.stateField], error: `This job can not continue: the app has no handler ${jobHandlerName}.` }
+            : job[this.options.stateField],
           progress: job[this.options.progressField],
           customComponent: this.jobCustomComponents[job[this.options.jobHandlerField]],
         };

@@ -28,7 +28,7 @@ export const useBackgroundJobApi = defineStore('jobInfo', () => {
   }
 
   async function openJobInfoPopup(jobId: string) {
-    if (!jobId) return null;
+    if (jobId == null || jobId === '') return null;
     const job = await fetchJobInfo(jobId);
     if (job) {
       currentJob.value = job;

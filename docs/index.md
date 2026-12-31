@@ -269,7 +269,7 @@ After registering a handler, you can create a job. For example:
 
   if (fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
     const app = express();
-    app.use(express.json());
+    app.use(express.json({ limit: '5mb' }));
 
     //diff-add
     app.post(`${ADMIN_BASE_URL}/api/create-job/`,
