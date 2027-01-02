@@ -81,7 +81,9 @@
   const isDropdownOpen = ref(false);
   const allJobsModal = ref<InstanceType<typeof Modal> | null>(null);
   const jobs = ref<IJob[]>([]);
+  const queuedJobsNotInList = ref(0);
   let unsubscribeJobUpdates: (() => void) | undefined;
+  let stopReconnectListener: (() => void) | undefined;
 
   watch(isDropdownOpen, (open) => {
     if (open) {
@@ -103,7 +105,7 @@
   })
 
   const jobsCount = computed(() => {
-    return activeJobs.value.length;
+    return activeJobs.value.length + queuedJobsNotInList.value;
   })
 
   const overallProgress = computed(() => {
@@ -126,12 +128,15 @@
         method: 'POST',
       });
       jobs.value = res.jobs;
+      queuedJobsNotInList.value = res.queuedJobsNotInList;
     } catch (error) {
       console.error('Error fetching jobs:', error);
     }
   }
 
   onMounted(async () => {
+    // older adminforth versions have no onReconnect
+    stopReconnectListener = websocket.onReconnect?.(loadJobs);
     unsubscribeJobUpdates = websocket.subscribe('/background-jobs-job-update', (data) => {
       if (data.status === 'DONE_WITH_ERRORS' && data.error) {
         adminforth.alert({
@@ -156,6 +161,9 @@
             ...data.state,
           };
         }
+      } else if (queuedJobsNotInList.value > 0 && data.status && data.status !== 'QUEUED') {
+        // a queued job beyond the list was started or cancelled, only a reload tells which one
+        loadJobs();
       } else if (data.name && data.createdAt) {
         jobs.value.unshift({
           id: data.jobId,
@@ -175,6 +183,7 @@
 
   onUnmounted(() => {
     unsubscribeJobUpdates?.();
+    stopReconnectListener?.();
   });
 
 </script>

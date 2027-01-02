@@ -42,11 +42,11 @@
       </div>
 
       <div
-        v-if="tasksStorageLost"
+        v-if="tasksStorageLost || tasksError"
         class="flex items-start gap-2 p-3 rounded-default border border-lightWarningBorder bg-lightWarningSoft text-lightWarning dark:border-darkWarningBorder dark:bg-darkWarningSoft dark:text-darkWarning"
       >
         <IconTriangleAlert class="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
-        <span>{{ t('Task details are no longer available: the task storage of this job was deleted.') }}</span>
+        <span>{{ tasksError || t('Task details are no longer available: the task storage of this job was deleted.') }}</span>
       </div>
 
       <component
@@ -117,8 +117,10 @@ type TaskStateFieldUpdate = JobStateFieldUpdate & {
 
 const jobTasks = ref<JobTask[]>([]);
 const tasksStorageLostForJobId = ref<string | null>(null);
+const tasksError = ref('');
 const tasksStorageLost = computed(() => tasksStorageLostForJobId.value === props.job.id);
 const subscriptionCleanups = new Set<() => void>();
+let lastTasksRequest: Parameters<typeof getJobTasks> | undefined;
 
 function getUniqueFieldNames(fieldNames: string[]): string[] {
   return Array.from(new Set(fieldNames.filter((fieldName) => typeof fieldName === 'string' && fieldName.length > 0)));
@@ -272,6 +274,7 @@ async function getJobTasks(limit: number = 10, offset: number = 0, fieldsToRetur
   if (tasksStorageLost.value) {
     return [];
   }
+  lastTasksRequest = [limit, offset, fieldsToReturn];
   try {
     const res = await callAdminForthApi({
       path: `/plugin/${props.meta.pluginInstanceId}/get-tasks`,
@@ -283,6 +286,7 @@ async function getJobTasks(limit: number = 10, offset: number = 0, fieldsToRetur
         fieldsToReturn,
       },
     });
+    tasksError.value = res.ok ? '' : res.message || res.error;
     if (res.ok) {
       if (res.data.storageLost) {
         tasksStorageLostForJobId.value = props.job.id;
@@ -290,11 +294,15 @@ async function getJobTasks(limit: number = 10, offset: number = 0, fieldsToRetur
       const tasks = res.data.tasks as JobTask[];
       const startIndex = offset || 0;
       for (let taskIndex = 0; taskIndex < tasks.length; taskIndex++) {
-        jobTasks.value[startIndex + taskIndex] = tasks[taskIndex];
+        // updated in place, the task details component keeps the task objects it got before, maybe with other fields
+        const task = jobTasks.value[startIndex + taskIndex];
+        jobTasks.value[startIndex + taskIndex] = Object.assign(task ?? {}, tasks[taskIndex], {
+          state: { ...task?.state, ...tasks[taskIndex].state },
+        });
       }
       return jobTasks.value.slice(startIndex, startIndex + tasks.length);
     } else {
-      console.error('Error fetching job tasks:', res.error);
+      console.error('Error fetching job tasks:', tasksError.value);
       return [];
     }
   } catch (error) {
@@ -316,7 +324,21 @@ watch(
   { immediate: true, once: true } // a later error is shown by the jobs menu when the job ends
 );
 
+// updates sent while the websocket was disconnected are lost
+async function reloadJob() {
+  await refreshJob();
+  if (lastTasksRequest) {
+    await getJobTasks(...lastTasksRequest);
+  }
+}
+
 onMounted(() => {
+  // older adminforth versions have no onReconnect
+  const stopReconnectListener = websocket.onReconnect?.(reloadJob);
+  if (stopReconnectListener) {
+    subscriptionCleanups.add(stopReconnectListener);
+  }
+
   const taskStatusPath = `/background-jobs-task-update/${props.job.id}`;
   subscriptionCleanups.add(websocket.subscribe(taskStatusPath, handleTaskStatusUpdate));
 

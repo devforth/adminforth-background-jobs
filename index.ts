@@ -29,10 +29,10 @@ const getTasksBodySchema = z.object({
 type TaskStatus = 'SCHEDULED' | 'IN_PROGRESS' | 'DONE' | 'FAILED' | 'DELETED';
 type JobStatus = 'QUEUED' | 'IN_PROGRESS' | 'DONE' | 'DONE_WITH_ERRORS' | 'CANCELLED';
 const TERMINAL_JOB_STATUSES: JobStatus[] = ['DONE', 'DONE_WITH_ERRORS', 'CANCELLED'];
-const ACTIVE_JOB_STATUSES: JobStatus[] = ['QUEUED', 'IN_PROGRESS'];
 const TASKS_STORAGE_LOST_ERROR = 'Tasks data of this job is lost: its task storage was not found';
 // the jobs list is for watching active jobs, the rest of the history is on the jobs resource page
 const FINISHED_JOBS_IN_LIST = 5;
+const QUEUED_JOBS_IN_LIST = 50;
 const DEFAULT_PARALLEL_LIMIT = 3;
 const DEFAULT_CONCURRENCY_LIMIT = 1;
 // an update whose database read does not answer must not hold back all later updates of the job
@@ -189,6 +189,11 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         force: true,
       }).catch((error) => afLogger.error(`Failed to delete the task storage of job ${recordId}: ${error}`));
 
+      // like a cancelled job, a deleted running one frees its concurrency slot
+      if (record[this.options.statusField] === 'IN_PROGRESS') {
+        await this.startQueuedJobsSafely(record[this.options.jobHandlerField]);
+      }
+
       return {ok: true};
     })
   }
@@ -265,7 +270,8 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
 
     for (let taskIndex = 0; taskIndex < totalTasks; taskIndex++) {
       const status = await this.getLevelDbTaskStatusField(levelDb, taskIndex.toString());
-      if (status === 'FAILED') {
+      // no status: the task was counted, but the process stopped before its record was stored
+      if (status === 'FAILED' || status === null) {
         failedTasks++;
       } else if (status === 'DONE') {
         succeededTasks++;
@@ -316,7 +322,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     if (this.levelDbCloseTimers[jobId]) {
       clearTimeout(this.levelDbCloseTimers[jobId]);
     }
-    this.levelDbCloseTimers[jobId] = setTimeout(() => { this.closeLevelDbIfIdle(jobId); }, delay);
+    this.levelDbCloseTimers[jobId] = setTimeout(() => { this.closeLevelDbIfIdle(jobId); }, delay).unref();
   }
 
   private async closeLevelDbIfIdle(jobId: string) {
@@ -816,12 +822,13 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       const jobLevelDb = await this.getLevelDbForTheJob(jobId);
       const currentTotalTasks = await this.getTotalTasksInLevelDb(jobLevelDb);
       const newTotalTasks = currentTotalTasks + tasks.length;
-      await jobLevelDb.put('_meta:count', `${newTotalTasks}`);
       const createTaskRecordsPromises = tasks.map((task, index) => {
         return this.createLevelDbTaskRecord(jobLevelDb, (currentTotalTasks + index).toString(), task.state);
       });
 
       await Promise.all(createTaskRecordsPromises);
+      // written last, so a stop in between leaves no count of tasks which were never stored
+      await jobLevelDb.put('_meta:count', `${newTotalTasks}`);
       // a running job takes the new tasks into free slots of its parallel limit right away, otherwise they are
       // picked up from storage when the job starts or rescans its unfinished tasks
       this.addTasksToRunningJob[jobId]?.(currentTotalTasks, tasks);
@@ -1002,7 +1009,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     const limit = pLimit(parrallelLimit);
     let pendingTasks: Promise<void>[] = [];
     const enqueueTask = (taskIndex: number, task: taskType) => {
-      pendingTasks.push(limit(() => taskHandler(taskIndex, task)));
+      const pendingTask = limit(() => taskHandler(taskIndex, task));
+      // a task added to a running job can fail before its batch is awaited, an unhandled rejection stops the process
+      pendingTask.catch(() => {});
+      pendingTasks.push(pendingTask);
     };
     tasks.forEach((task, taskIndex) => enqueueTask(taskIndex, task));
 
@@ -1015,16 +1025,17 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         }
       });
     };
+    let tasksBatch: Promise<void>[] = [];
     try {
       // tasks enqueued while a batch runs form the next batch, so the loop ends only when nothing is left
       while (pendingTasks.length > 0) {
-        const tasksBatch = pendingTasks;
+        tasksBatch = pendingTasks;
         pendingTasks = [];
         await Promise.all(tasksBatch);
       }
     } catch (error) {
-      // tasks enqueued after the failed batch are not awaited anymore, so their rejections must not go unhandled
-      pendingTasks.forEach((pendingTask) => pendingTask.catch(() => {}));
+      // the other tasks end before the final status lets the next job start
+      await Promise.allSettled([...tasksBatch, ...pendingTasks]);
       throw error;
     } finally {
       delete this.addTasksToRunningJob[jobId];
@@ -1069,6 +1080,7 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         const finalStatus: JobStatus = allTasksDoneStatus.failedTasks === 0 ? 'DONE' : 'DONE_WITH_ERRORS';
         await this.waitForDatabase(() => this.adminforth.resource(this.getResourceId()).update(jobId, {
           [this.options.statusField]: finalStatus,
+          [this.options.progressField]: 100,
           [this.options.finishedAtField]: (new Date()).toISOString(),
         }))
         return { unfinishedTasksAfterFinishCallback, finalStatus };
@@ -1086,12 +1098,12 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       }
 
       if (finalStatus === 'DONE') {
-        this.publishJobUpdate({ jobId, status: 'DONE', finishedAt: (new Date()).toISOString() });
+        this.publishJobUpdate({ jobId, status: 'DONE', progress: 100, finishedAt: (new Date()).toISOString() });
         this.cleanupJobMutexIfTerminalStatus(jobId, 'DONE');
         await this.triggerOnAllTasksDone(onAllTasksDone, jobLevelDb, jobId);
       } else {
         const jobError = await this.waitForDatabase(() => this.getJobStateField(jobId, 'error'));
-        this.publishJobUpdate({ jobId, status: 'DONE_WITH_ERRORS', finishedAt: (new Date()).toISOString(), error: jobError });
+        this.publishJobUpdate({ jobId, status: 'DONE_WITH_ERRORS', progress: 100, finishedAt: (new Date()).toISOString(), error: jobError });
         this.cleanupJobMutexIfTerminalStatus(jobId, 'DONE_WITH_ERRORS');
         await this.triggerOnAllTasksDone(onAllTasksDone, jobLevelDb, jobId);
       }
@@ -1101,8 +1113,8 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
 
   private async getLastJobStatus(jobId: string): Promise<string> {
     const currentJobRecord = await this.waitForDatabase(() => this.adminforth.resource(this.getResourceId()).get(Filters.EQ(this.getResourcePk(), jobId)));
-    const currentJobStatus = currentJobRecord[this.options.statusField];
-    return currentJobStatus;
+    // the record is missing when the job was deleted while it was running
+    return currentJobRecord ? currentJobRecord[this.options.statusField] : 'CANCELLED';
   }
 
   private async handleFinishTask(completedTasks: number, totalTasks: number, jobId: string, wasTaskSkipped: boolean) {
@@ -1142,12 +1154,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
         }));
         return finishedAt;
       });
-      if (!finishedAt) {
-        // finished before, its mutex is gone and was created again above
-        this.cleanupJobMutexIfTerminalStatus(jobId, 'DONE_WITH_ERRORS');
-        return;
+      // not set when the job was finished, cancelled or deleted before
+      if (finishedAt) {
+        this.publishJobUpdate({ jobId, status: 'DONE_WITH_ERRORS', finishedAt, error: errorMessage });
       }
-      this.publishJobUpdate({ jobId, status: 'DONE_WITH_ERRORS', finishedAt, error: errorMessage });
       this.cleanupJobMutexIfTerminalStatus(jobId, 'DONE_WITH_ERRORS');
       await this.startQueuedJobsSafely(jobHandlerName);
     } catch (failureHandlingError) {
@@ -1179,9 +1189,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       await this.handleJobProcessingFailure(jobId, jobHandlerName, new Error(TASKS_STORAGE_LOST_ERROR));
       return;
     }
+    const totalTasks = await this.getTotalTasksInLevelDb(jobLevelDb);
     const unfinishedTasks: taskType[] = [];
     let taskIndex = 0;
-    while (true) {
+    while (taskIndex < totalTasks) {
       const taskData = await jobLevelDb.get(taskIndex.toString());
       if (!taskData) {   
         break;
@@ -1324,6 +1335,10 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
     this.checkIfFieldInResource(resourceConfig, this.options.nameField, 'nameField');
     this.checkIfFieldInResource(resourceConfig, this.options.jobHandlerField, 'jobHandlerField');
 
+    // commands of the adminforth CLI load the app only to read its config, unfinished jobs belong to the app itself
+    if (process.env.ADMINFORTH_CLI) {
+      return;
+    }
 
     //Add temp delay to make sure, that all resources active. Probably should be fixed
     await new Promise(resolve => setTimeout(resolve, 1000));
@@ -1345,13 +1360,17 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
       handler: async ({ adminUser }) => {
         const resource = this.adminforth.resource(this.getResourceId());
         const visibleToUser = this.visibleToUserFilter(adminUser);
-        const [activeJobs, finishedJobs] = await Promise.all([
+        const queuedJobsFilter = Filters.AND(visibleToUser, Filters.EQ(this.options.statusField, 'QUEUED'));
+        // running jobs are bounded by the concurrency limits, only a queue can grow long, so only the queue is cut
+        const [runningJobs, queuedJobs, queuedJobsTotal, finishedJobs] = await Promise.all([
           resource.list(
-            Filters.AND(visibleToUser, Filters.IN(this.options.statusField, ACTIVE_JOB_STATUSES)),
+            Filters.AND(visibleToUser, Filters.EQ(this.options.statusField, 'IN_PROGRESS')),
             undefined,
             undefined,
             Sorts.DESC(this.options.createdAtField),
           ),
+          resource.list(queuedJobsFilter, QUEUED_JOBS_IN_LIST, 0, Sorts.ASC(this.options.createdAtField)),
+          resource.count(queuedJobsFilter),
           resource.list(
             Filters.AND(visibleToUser, Filters.IN(this.options.statusField, TERMINAL_JOB_STATUSES)),
             FINISHED_JOBS_IN_LIST,
@@ -1360,7 +1379,12 @@ export default class BackgroundJobsPlugin extends AdminForthPlugin {
           ),
         ]);
 
-        return { jobs: [...activeJobs, ...finishedJobs].map(job => this.toListJob(job)) };
+        const createdAt = (job: Record<string, any>) => new Date(job[this.options.createdAtField]).getTime();
+        const activeJobs = [...runningJobs, ...queuedJobs].sort((a, b) => createdAt(b) - createdAt(a));
+        return {
+          jobs: [...activeJobs, ...finishedJobs].map(job => this.toListJob(job)),
+          queuedJobsNotInList: Math.max(0, queuedJobsTotal - queuedJobs.length),
+        };
       }
     });
 

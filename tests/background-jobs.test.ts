@@ -410,6 +410,22 @@ describe('BackgroundJobsPlugin job processing', () => {
     );
   });
 
+  it('finishes a job without tasks at 100 percent', async () => {
+    const { adminforth, plugin, resource } = await createHarness();
+    plugin.registerTaskHandler({ handler: vi.fn(), jobHandlerName: 'handler' });
+
+    const jobId = await plugin.startNewJob('Empty', { pk: 'user-1' } as any, [], 'handler');
+
+    await eventually(() => {
+      expect(resource.records.get(jobId)).toMatchObject({ progress: 100, status: 'DONE' });
+      expect(adminforth.websocket.publish).toHaveBeenCalledWith(
+        '/background-jobs-job-update',
+        expect.objectContaining({ jobId, progress: 100, status: 'DONE' }),
+        expect.any(Function),
+      );
+    });
+  });
+
   it('marks failed tasks and completes the job with errors', async () => {
     const { adminforth, plugin, resource } = await createHarness();
     const onAllTasksDone = vi.fn();
@@ -707,6 +723,42 @@ describe('BackgroundJobsPlugin job processing', () => {
     expect(getJobStore(jobId).get('_meta:count')).toBe('1');
     expect(readTask(jobId, 1)).toBeUndefined();
     expect(resource.records.get(jobId)).toMatchObject({ status: 'DONE' });
+  });
+
+  it('runs the other tasks of a failed job before the job frees its slot', async () => {
+    const { plugin, resource } = await createHarness();
+    const { handler, release, startedTasks } = createGatedHandler();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'failing', parallelLimit: 2 });
+    const jobId = await plugin.startNewJob('Failing', null, ['a', 'b', 'c'].map((name) => ({ state: { name } })), 'failing');
+    await eventually(() => expect(startedTasks).toEqual(['a', 'b']));
+
+    // a read is repeated once, so it has to fail twice
+    resource.get.mockRejectedValueOnce(new Error('database is locked'));
+    resource.get.mockRejectedValueOnce(new Error('database is locked'));
+    release('a');
+    await eventually(() => expect(startedTasks).toEqual(['a', 'b', 'c']));
+    expect(resource.records.get(jobId)).toMatchObject({ status: 'IN_PROGRESS' });
+
+    release('b');
+    release('c');
+    await eventually(() => expect(resource.records.get(jobId)).toMatchObject({ status: 'DONE_WITH_ERRORS' }));
+  });
+
+  it('finishes with errors when a task added to a running job fails before the first batch ends', async () => {
+    const { plugin, resource } = await createHarness();
+    const { handler, release, startedTasks } = createGatedHandler();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'added', parallelLimit: 2 });
+    const jobId = await plugin.startNewJob('Added', null, [{ state: { name: 'a' } }], 'added');
+    await plugin.addNewTasksToExistingJob(jobId, [{ state: { name: 'b' } }]);
+    await eventually(() => expect(startedTasks).toEqual(['a', 'b']));
+
+    // vitest fails the run when the rejection of this task is unhandled
+    resource.get.mockRejectedValueOnce(new Error('database is locked'));
+    resource.get.mockRejectedValueOnce(new Error('database is locked'));
+    release('b');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release('a');
+    await eventually(() => expect(resource.records.get(jobId)).toMatchObject({ status: 'DONE_WITH_ERRORS' }));
   });
 
   it('finishes with errors when beforeJobFinish fails', async () => {
@@ -1160,6 +1212,26 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     await eventually(() => expect(resource.records.get(queuedJobId)).toMatchObject({ status: 'DONE' }));
   });
 
+  it('starts the next queued job when the running one is deleted', async () => {
+    const { plugin, resource } = await createHarness();
+    const { handler, release, startedTasks } = createGatedHandler();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'deletable', parallelLimit: 1 });
+    const tasksOf = (...names: string[]) => names.map((name) => ({ state: { name } }));
+    const runningJobId = await plugin.startNewJob('Sync', null, tasksOf('running', 'never'), 'deletable');
+    const queuedJobId = await plugin.startNewJob('Sync', null, tasksOf('waiting'), 'deletable');
+    await eventually(() => expect(startedTasks).toEqual(['running']));
+
+    const record = resource.records.get(runningJobId);
+    resource.records.delete(runningJobId);
+    await (plugin as any).resourceConfig.hooks.delete.afterSave[0]({ record, recordId: runningJobId });
+
+    await eventually(() => expect(startedTasks).toEqual(['running', 'waiting']));
+    release('running');
+    release('waiting');
+    await eventually(() => expect(resource.records.get(queuedJobId)).toMatchObject({ status: 'DONE' }));
+    expect(startedTasks).toEqual(['running', 'waiting']);
+  });
+
   it('cancels a job which is still queued', async () => {
     const { plugin, resource } = await createHarness();
     const { handler, startedTasks } = createGatedHandler();
@@ -1428,6 +1500,48 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     await eventually(() => expect(restartedResource.records.get('job-1')).toMatchObject({ status: 'DONE_WITH_ERRORS' }));
   });
 
+  it('starts the next queued job when the run of a deleted job fails', async () => {
+    const { plugin, resource } = await createHarness();
+    const { handler, release, startedTasks } = createGatedHandler();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'deletable', parallelLimit: 1 });
+    const deletedJobId = await plugin.startNewJob('Sync', null, [{ state: { name: 'running' } }], 'deletable');
+    await plugin.startNewJob('Sync', null, [{ state: { name: 'waiting' } }], 'deletable');
+    await eventually(() => expect(startedTasks).toEqual(['running']));
+
+    resource.records.delete(deletedJobId);
+    await (plugin as any).handleJobProcessingFailure(deletedJobId, 'deletable', new Error('the task storage is closed'));
+
+    await eventually(() => expect(startedTasks).toEqual(['running', 'waiting']));
+    release('running');
+    release('waiting');
+  });
+
+  it('runs the stored tasks of a resumed job and finishes it with errors when other counted tasks were not stored', async () => {
+    const { plugin, resource } = await createHarness([seedJob({ id: 'job-cut', jobHandler: 'cut' })]);
+    seedTasks('job-cut', [{ state: {}, status: 'DONE' }, { state: {}, status: 'SCHEDULED' }]).set('_meta:count', '4');
+    const handler = vi.fn();
+    const onAllTasksDone = vi.fn();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'cut', onAllTasksDone });
+
+    await (plugin as any).processAllUnfinishedJobs();
+
+    await eventually(() => expect(onAllTasksDone).toHaveBeenCalledWith({ jobId: 'job-cut', failedTasks: 2, succeededTasks: 2 }));
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(resource.records.get('job-cut')).toMatchObject({ status: 'DONE_WITH_ERRORS' });
+  });
+
+  it('does not run stored tasks of a resumed job which were not counted yet', async () => {
+    const { plugin, resource } = await createHarness([seedJob({ id: 'job-uncounted', jobHandler: 'uncounted' })]);
+    seedTasks('job-uncounted', [{ state: {}, status: 'SCHEDULED' }, { state: {}, status: 'SCHEDULED' }]).set('_meta:count', '1');
+    const handler = vi.fn();
+    plugin.registerTaskHandler({ handler, jobHandlerName: 'uncounted' });
+
+    await (plugin as any).processAllUnfinishedJobs();
+
+    await eventually(() => expect(resource.records.get('job-uncounted')).toMatchObject({ progress: 100, status: 'DONE' }));
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
   it('only logs a database error of the startup resume, so it can not crash the process', async () => {
     const { adminforth, plugin, resource } = await createHarness();
     resource.list.mockRejectedValueOnce(new Error('db is restarting'));
@@ -1443,6 +1557,18 @@ describe('BackgroundJobsPlugin queued jobs', () => {
     expect(() =>
       plugin.registerTaskHandler({ concurrencyLimit: 0, handler: vi.fn(), jobHandlerName: 'bad-limit' }),
     ).toThrow('concurrencyLimit for jobHandler bad-limit must be an integer greater than 0');
+  });
+
+  it('does not resume unfinished jobs when a command of the CLI loads the app', async () => {
+    const { adminforth, plugin } = await createHarness([seedJob({ id: 'job-of-app', status: 'IN_PROGRESS' })]);
+    const resume = vi.spyOn(plugin as any, 'processAllUnfinishedJobs');
+    vi.stubEnv('ADMINFORTH_CLI', 'true');
+    try {
+      await plugin.validateConfigAfterDiscover(adminforth as any, resourceConfig as any);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(resume).not.toHaveBeenCalled();
   });
 });
 
@@ -1507,6 +1633,16 @@ describe('BackgroundJobsPlugin public job and task APIs', () => {
     expect(getJobStore('job-add').get('_meta:count')).toBe('4');
     expect(readTask('job-add', 2)).toEqual({ state: { input: 3 }, status: 'SCHEDULED' });
     expect(readTask('job-add', 3)).toEqual({ state: { input: 4 }, status: 'SCHEDULED' });
+  });
+
+  it('does not count added tasks before their records are stored', async () => {
+    const { plugin } = await createHarness([seedJob({ id: 'job-add-cut' })]);
+    seedTasks('job-add-cut', [{ state: {}, status: 'DONE' }]);
+    vi.spyOn(plugin as any, 'createLevelDbTaskRecord').mockRejectedValue(new Error('no space left on device'));
+
+    await expect(plugin.addNewTasksToExistingJob('job-add-cut', [{ state: {} }])).rejects.toThrow('no space left');
+
+    expect(getJobStore('job-add-cut').get('_meta:count')).toBe('1');
   });
 
   it('keeps every task of concurrent appends to the same job under its own index', async () => {
@@ -1825,6 +1961,7 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
           status: 'DONE',
         },
       ],
+      queuedJobsNotInList: 0,
     });
 
     const jobInfo = await endpoints.get('POST /plugin/get-background-job-info')({
@@ -1945,6 +2082,25 @@ describe('BackgroundJobsPlugin REST endpoint handlers', () => {
     expect(listJobs.jobs.map((job: any) => job.id)).toEqual([
       'active-new', 'active-old', 'done-1', 'done-2', 'done-3', 'done-4', 'done-5',
     ]);
+  });
+
+  it('lists the 50 oldest queued jobs and the running ones newest first, and counts the queued jobs left out', async () => {
+    const minute = (n: number) => `2026-06-01T00:${String(n).padStart(2, '0')}:00.000Z`;
+    const { plugin } = await createHarness([
+      seedJob({ createdAt: minute(5), id: 'running', status: 'IN_PROGRESS' }),
+      ...Array.from({ length: 52 }, (_, n) => seedJob({ createdAt: minute(n + 6), id: `queued-${n}`, status: 'QUEUED' })),
+    ]);
+    const endpoints = new Map<string, any>();
+    plugin.setupEndpoints({
+      endpoint: (definition: any) => endpoints.set(`${definition.method} ${definition.path}`, definition.handler),
+    } as any);
+
+    const listJobs = await endpoints.get('POST /plugin/test-plugin/get-list-of-jobs')({ adminUser: { pk: 'user-1' } });
+
+    expect(listJobs.jobs.map((job: any) => job.id)).toEqual([
+      ...Array.from({ length: 50 }, (_, n) => `queued-${49 - n}`), 'running',
+    ]);
+    expect(listJobs.queuedJobsNotInList).toBe(2);
   });
 
   it('pages all jobs of the user newest first with the total', async () => {
